@@ -1,0 +1,47 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# --- Virtual environments ---
+.venv/
+venv/
+env/
+
+# --- Secrets / local config ---
+.env
+.env.*
+
+# --- Editors / OS ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- Model weights (downloaded automatically by Ultralytics / Hugging Face) ---
+*.pt
+*.pth
+*.onnx
+*.engine
+*.safetensors
+models/*
+!models/.gitkeep
+
+# --- Ultralytics run outputs (predict/track with save=True) ---
+runs/
+
+# --- Data: large videos and generated outputs ---
+data/videos/
+data/output/
+*.mp4
+*.avi
+*.mov
+*.mkv

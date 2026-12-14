@@ -1,0 +1,530 @@
+import cv2
+import torch
+import numpy as np
+
+from pathlib import Path
+from ultralytics import YOLO
+from transformers import (
+    AutoImageProcessor,
+    SegformerForSemanticSegmentation
+)
+from torch.nn.functional import interpolate
+
+
+# ==========================================
+# CONFIGURATION
+# ==========================================
+
+VIDEO_PATH = "data/videos/traffic.mp4"
+OUTPUT_PATH = "data/output/automatic_counted_traffic.mp4"
+
+SEGMENTATION_MODEL = "nvidia/segformer-b2-finetuned-ade-512-512"
+DETECTION_MODEL = "yolo26m.pt"
+
+VEHICLE_CLASSES = [2, 3, 5, 7]
+
+LINE_POSITION = 0.65
+
+CONFIDENCE = 0.25
+IMAGE_SIZE = 1280
+
+device = 0 if torch.cuda.is_available() else "cpu"
+
+print("Using:", torch.cuda.get_device_name(0) if device == 0 else "CPU")
+
+
+# ==========================================
+# LOAD ROAD SEGMENTATION MODEL
+# ==========================================
+
+print("\nLoading road segmentation model...")
+
+processor = AutoImageProcessor.from_pretrained(
+    SEGMENTATION_MODEL
+)
+
+segmentation_model = SegformerForSemanticSegmentation.from_pretrained(
+    SEGMENTATION_MODEL
+).to("cuda" if device == 0 else "cpu")
+
+segmentation_model.eval()
+
+road_class_id = next(
+    (
+        class_id
+        for class_id, label in segmentation_model.config.id2label.items()
+        if label.lower() == "road"
+    ),
+    None
+)
+
+if road_class_id is None:
+    raise RuntimeError("Road class not found.")
+
+
+# ==========================================
+# LOAD VIDEO AND READ FIRST FRAME
+# ==========================================
+
+cap = cv2.VideoCapture(VIDEO_PATH)
+
+if not cap.isOpened():
+    raise RuntimeError("Could not open input video.")
+
+ret, first_frame = cap.read()
+
+if not ret:
+    raise RuntimeError("Could not read first video frame.")
+
+height, width = first_frame.shape[:2]
+
+cap.release()
+
+
+# ==========================================
+# DETECT ROAD
+# ==========================================
+
+print("\nDetecting road...")
+
+rgb_frame = cv2.cvtColor(
+    first_frame,
+    cv2.COLOR_BGR2RGB
+)
+
+inputs = processor(
+    images=rgb_frame,
+    return_tensors="pt"
+)
+
+segmentation_device = next(
+    segmentation_model.parameters()
+).device
+
+inputs = {
+    key: value.to(segmentation_device)
+    for key, value in inputs.items()
+}
+
+with torch.inference_mode():
+    outputs = segmentation_model(**inputs)
+
+logits = interpolate(
+    outputs.logits,
+    size=(height, width),
+    mode="bilinear",
+    align_corners=False
+)
+
+prediction = logits.argmax(dim=1)[0]
+
+road_mask = (
+    prediction == road_class_id
+).cpu().numpy().astype(np.uint8)
+
+
+# ==========================================
+# CLEAN ROAD MASK
+# ==========================================
+
+kernel = np.ones((9, 9), np.uint8)
+
+road_mask = cv2.morphologyEx(
+    road_mask,
+    cv2.MORPH_CLOSE,
+    kernel
+)
+
+num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+    road_mask,
+    connectivity=8
+)
+
+if num_labels <= 1:
+    raise RuntimeError("No road detected.")
+
+largest_label = 1 + np.argmax(
+    stats[1:, cv2.CC_STAT_AREA]
+)
+
+road_mask = (
+    labels == largest_label
+).astype(np.uint8)
+
+ys, xs = np.where(road_mask == 1)
+
+points = np.column_stack(
+    (xs, ys)
+).astype(np.float64)
+
+if len(points) < 100:
+    raise RuntimeError("Insufficient road pixels.")
+
+
+# ==========================================
+# PCA ROAD ORIENTATION
+# ==========================================
+
+print("Calculating road orientation...")
+
+mean, eigenvectors = cv2.PCACompute(
+    points,
+    mean=None
+)
+
+road_center = mean[0]
+
+road_direction = eigenvectors[0]
+
+# Direction perpendicular to the road.
+cross_direction = np.array([
+    -road_direction[1],
+    road_direction[0]
+])
+
+relative_points = points - road_center
+
+longitudinal = (
+    relative_points @ road_direction
+)
+
+minimum = np.percentile(longitudinal, 1)
+maximum = np.percentile(longitudinal, 99)
+
+road_length = maximum - minimum
+
+if road_length < 20:
+    raise RuntimeError("Road region is too small.")
+
+target_position = (
+    minimum + LINE_POSITION * road_length
+)
+
+target_point = (
+    road_center + target_position * road_direction
+)
+
+
+# ==========================================
+# CALCULATE FULL-FRAME COUNTING LINE
+# ==========================================
+
+print("Calculating counting line...")
+
+dx, dy = cross_direction
+
+intersections = []
+
+if abs(dx) > 1e-8:
+    for x in [0, width - 1]:
+        t = (x - target_point[0]) / dx
+        y = target_point[1] + t * dy
+
+        if 0 <= y <= height - 1:
+            intersections.append((x, y))
+
+if abs(dy) > 1e-8:
+    for y in [0, height - 1]:
+        t = (y - target_point[1]) / dy
+        x = target_point[0] + t * dx
+
+        if 0 <= x <= width - 1:
+            intersections.append((x, y))
+
+unique_intersections = []
+
+for point in intersections:
+    if not any(
+        np.linalg.norm(
+            np.array(point) - np.array(existing)
+        ) < 1
+        for existing in unique_intersections
+    ):
+        unique_intersections.append(point)
+
+if len(unique_intersections) < 2:
+    raise RuntimeError("Could not calculate full-frame line.")
+
+pairs = [
+    (a, b)
+    for i, a in enumerate(unique_intersections)
+    for b in unique_intersections[i + 1:]
+]
+
+point_a, point_b = max(
+    pairs,
+    key=lambda pair: np.linalg.norm(
+        np.array(pair[0]) - np.array(pair[1])
+    )
+)
+
+point_a = tuple(np.round(point_a).astype(int))
+point_b = tuple(np.round(point_b).astype(int))
+
+print("Counting line:", point_a, point_b)
+
+
+# ==========================================
+# LOAD YOLO MODEL
+# ==========================================
+
+print("\nLoading vehicle detection model...")
+
+model = YOLO(DETECTION_MODEL)
+
+
+# ==========================================
+# PREPARE OUTPUT VIDEO
+# ==========================================
+
+cap = cv2.VideoCapture(VIDEO_PATH)
+
+fps = cap.get(cv2.CAP_PROP_FPS)
+
+if fps <= 0:
+    fps = 30
+
+Path(OUTPUT_PATH).parent.mkdir(
+    parents=True,
+    exist_ok=True
+)
+
+fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+
+writer = cv2.VideoWriter(
+    OUTPUT_PATH,
+    fourcc,
+    fps,
+    (width, height)
+)
+
+if not writer.isOpened():
+    raise RuntimeError("Could not create output video.")
+
+
+# ==========================================
+# VEHICLE COUNTING VARIABLES
+# ==========================================
+
+vehicle_positions = {}
+counted_ids = set()
+
+total_count = 0
+
+counts = {
+    "car": 0,
+    "motorcycle": 0,
+    "bus": 0,
+    "truck": 0
+}
+
+
+# ==========================================
+# SIGNED DISTANCE FUNCTION
+# ==========================================
+
+def signed_distance(point, line_start, line_end):
+
+    x, y = point
+
+    x1, y1 = line_start
+    x2, y2 = line_end
+
+    dx = x2 - x1
+    dy = y2 - y1
+
+    return (
+        dx * (y - y1) - dy * (x - x1)
+    ) / np.sqrt(dx ** 2 + dy ** 2)
+
+
+# ==========================================
+# PROCESS VIDEO
+# ==========================================
+
+print("\nStarting vehicle tracking and counting...")
+
+frame_number = 0
+
+while True:
+
+    ret, frame = cap.read()
+
+    if not ret:
+        break
+
+    frame_number += 1
+
+    results = model.track(
+        frame,
+        persist=True,
+        tracker="bytetrack.yaml",
+        device=device,
+        classes=VEHICLE_CLASSES,
+        conf=CONFIDENCE,
+        imgsz=IMAGE_SIZE,
+        verbose=False
+    )
+
+    result = results[0]
+
+    # Draw full-frame counting line.
+    cv2.line(
+        frame,
+        point_a,
+        point_b,
+        (0, 0, 255),
+        4
+    )
+
+    if result.boxes is not None and result.boxes.id is not None:
+
+        boxes = result.boxes
+
+        track_ids = boxes.id.int().cpu().tolist()
+        class_ids = boxes.cls.int().cpu().tolist()
+        confidences = boxes.conf.cpu().tolist()
+        coordinates = boxes.xyxy.cpu().numpy()
+
+        for track_id, class_id, confidence, box in zip(
+            track_ids,
+            class_ids,
+            confidences,
+            coordinates
+        ):
+
+            x1, y1, x2, y2 = map(int, box)
+
+            center_x = (x1 + x2) // 2
+            center_y = (y1 + y2) // 2
+
+            center = (center_x, center_y)
+
+            class_name = model.names[class_id]
+
+            current_distance = signed_distance(
+                center,
+                point_a,
+                point_b
+            )
+
+            previous_distance = vehicle_positions.get(
+                track_id
+            )
+
+            # Check whether the vehicle crossed the line.
+            if previous_distance is not None:
+
+                crossed_line = (
+                    (previous_distance < 0 and current_distance >= 0)
+                    or
+                    (previous_distance > 0 and current_distance <= 0)
+                )
+
+                if crossed_line and track_id not in counted_ids:
+
+                    counted_ids.add(track_id)
+
+                    total_count += 1
+
+                    if class_name in counts:
+                        counts[class_name] += 1
+
+                    print(
+                        f"Vehicle {track_id} crossed. "
+                        f"Type: {class_name}. "
+                        f"Total: {total_count}"
+                    )
+
+            vehicle_positions[track_id] = current_distance
+
+            # Draw vehicle bounding box.
+            cv2.rectangle(
+                frame,
+                (x1, y1),
+                (x2, y2),
+                (0, 255, 0),
+                2
+            )
+
+            # Draw tracking ID.
+            label = f"ID {track_id} | {class_name}"
+
+            cv2.putText(
+                frame,
+                label,
+                (x1, max(y1 - 10, 20)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (255, 255, 255),
+                2
+            )
+
+            cv2.circle(
+                frame,
+                center,
+                4,
+                (255, 0, 0),
+                -1
+            )
+
+    # Display total count.
+    cv2.rectangle(
+        frame,
+        (10, 10),
+        (280, 160),
+        (0, 0, 0),
+        -1
+    )
+
+    cv2.putText(
+        frame,
+        f"Total Vehicles: {total_count}",
+        (20, 40),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (255, 255, 255),
+        2
+    )
+
+    y_offset = 75
+
+    for vehicle_type, count in counts.items():
+
+        cv2.putText(
+            frame,
+            f"{vehicle_type}: {count}",
+            (20, y_offset),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (255, 255, 255),
+            1
+        )
+
+        y_offset += 22
+
+    writer.write(frame)
+
+    if frame_number % 100 == 0:
+        print(f"Processed {frame_number} frames.")
+
+
+# ==========================================
+# CLEANUP
+# ==========================================
+
+cap.release()
+writer.release()
+
+cv2.destroyAllWindows()
+
+print("\n================================")
+print("TRAFFIC ANALYSIS COMPLETE")
+print("================================")
+
+print("Total vehicles:", total_count)
+
+for vehicle_type, count in counts.items():
+    print(f"{vehicle_type}: {count}")
+
+print("\nOutput saved to:", OUTPUT_PATH)
