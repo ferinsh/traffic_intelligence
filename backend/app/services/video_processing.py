@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 from threading import Lock
+import time
 from uuid import UUID
 
 import imageio_ffmpeg
@@ -71,11 +72,15 @@ def _make_browser_compatible_video(video_path: Path):
     return video_path
 
 
-def create_processing_session(owner_id: str, camera_id: UUID | None = None):
+def create_processing_session(
+    owner_id: str,
+    camera_id: UUID | None = None,
+    source_type: str = "video",
+):
     session_data = {
         "owner_id": str(owner_id),
         "camera_id": str(camera_id) if camera_id else None,
-        "source_type": "video",
+        "source_type": source_type,
         "status": "pending",
         "total_vehicles": 0,
         "error_message": None,
@@ -118,6 +123,18 @@ def _update_session(session_id: str, owner_id: str, values: dict):
         raise RuntimeError("Could not update the owned processing session")
 
 
+def _update_camera_status(camera_id: str, owner_id: str, camera_status: str):
+    response = (
+        supabase.table("cameras")
+        .update({"status": camera_status})
+        .eq("id", camera_id)
+        .eq("owner_id", owner_id)
+        .execute()
+    )
+    if not response.data:
+        raise RuntimeError("Could not update the owned camera status")
+
+
 def mark_processing_session_failed(session_id: UUID, owner_id: str, message: str):
     _update_session(
         str(session_id),
@@ -134,7 +151,7 @@ def mark_interrupted_sessions_failed():
     """Mark jobs left pending by a backend restart as failed."""
     response = (
         supabase.table("processing_sessions")
-        .select("id")
+        .select("id, camera_id, owner_id")
         .in_("status", ["pending", "processing"])
         .execute()
     )
@@ -146,6 +163,10 @@ def mark_interrupted_sessions_failed():
                 "error_message": "Backend restarted before video processing completed.",
             }
         ).eq("id", row["id"]).execute()
+        if row.get("camera_id") and row.get("owner_id"):
+            supabase.table("cameras").update({"status": "offline"}).eq(
+                "id", row["camera_id"]
+            ).eq("owner_id", row["owner_id"]).execute()
 
 
 def _utc_now():
@@ -247,6 +268,7 @@ class VideoProcessingManager:
             thread_name_prefix="traffic-video",
         )
         self._lock = Lock()
+        self._active_camera_jobs = {}
 
     def submit(self, session_id: UUID, owner_id: str, input_path: Path):
         with self._lock:
@@ -256,6 +278,54 @@ class VideoProcessingManager:
                 str(owner_id),
                 input_path,
             )
+
+    def start_camera(
+        self,
+        session_id: UUID,
+        owner_id: str,
+        camera_id: UUID,
+        source_url: str,
+    ):
+        output_dir = OUTPUT_DIR / str(session_id)
+        stop_path = output_dir / "stop.requested"
+        with self._lock:
+            if self._active_camera_jobs:
+                raise RuntimeError("A camera stream is already active")
+            output_dir.mkdir(parents=True, exist_ok=True)
+            stop_path.unlink(missing_ok=True)
+            (output_dir / "camera_session").touch()
+            self._active_camera_jobs[str(camera_id)] = {
+                "session_id": str(session_id),
+                "owner_id": str(owner_id),
+                "stop_path": stop_path,
+            }
+            try:
+                self._executor.submit(
+                    self._run_camera_job,
+                    str(session_id),
+                    str(owner_id),
+                    str(camera_id),
+                    source_url,
+                    stop_path,
+                )
+            except Exception:
+                self._active_camera_jobs.pop(str(camera_id), None)
+                raise
+
+    def stop_camera(self, camera_id: UUID, owner_id: str):
+        with self._lock:
+            job = self._active_camera_jobs.get(str(camera_id))
+            if job is None or job["owner_id"] != str(owner_id):
+                return None
+            job["stop_path"].parent.mkdir(parents=True, exist_ok=True)
+            job["stop_path"].touch()
+            return job["session_id"]
+
+    def stop_all_cameras(self):
+        with self._lock:
+            for job in self._active_camera_jobs.values():
+                job["stop_path"].parent.mkdir(parents=True, exist_ok=True)
+                job["stop_path"].touch()
 
     def _run_job(self, session_id: str, owner_id: str, input_path: Path):
         output_dir = OUTPUT_DIR / session_id
@@ -335,6 +405,110 @@ class VideoProcessingManager:
                     "Could not save failed status for session %s",
                     session_id,
                 )
+
+    def _run_camera_job(
+        self,
+        session_id: str,
+        owner_id: str,
+        camera_id: str,
+        source_url: str,
+        stop_path: Path,
+    ):
+        output_dir = OUTPUT_DIR / session_id
+        try:
+            _update_session(
+                session_id,
+                owner_id,
+                {"status": "processing", "started_at": _utc_now()},
+            )
+            _update_camera_status(camera_id, owner_id, "online")
+            output_dir.mkdir(parents=True, exist_ok=True)
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "TRAFFIC_VIDEO_PATH": source_url,
+                    "TRAFFIC_OUTPUT_PATH": str(
+                        output_dir / "automatic_counted_traffic.mp4"
+                    ),
+                    "TRAFFIC_FLOW_CSV_PATH": str(output_dir / "traffic_flow.csv"),
+                    "TRAFFIC_EVENTS_CSV_PATH": str(
+                        output_dir / "vehicle_events.csv"
+                    ),
+                    "TRAFFIC_CONGESTION_CSV_PATH": str(
+                        output_dir / "congestion_analysis.csv"
+                    ),
+                    "TRAFFIC_STOP_FILE": str(stop_path),
+                }
+            )
+            log_path = output_dir / "processing.log"
+            counter_script = (
+                PROJECT_ROOT / "src" / "tracking" / "automatic_vehicle_counter.py"
+            )
+            with log_path.open("w", encoding="utf-8") as log_file:
+                process = subprocess.Popen(
+                    [sys.executable, str(counter_script)],
+                    cwd=PROJECT_ROOT,
+                    env=environment,
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                    creationflags=(
+                        subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+                    ),
+                )
+                while process.poll() is None:
+                    time.sleep(0.5)
+
+            if process.returncode != 0:
+                log_tail = log_path.read_text(
+                    encoding="utf-8", errors="replace"
+                )[-3000:]
+                raise RuntimeError(f"Camera processing failed. {log_tail.strip()}")
+            if not stop_path.is_file():
+                raise RuntimeError("The camera stream ended unexpectedly")
+
+            processed_video = output_dir / "automatic_counted_traffic.mp4"
+            if not processed_video.is_file():
+                raise RuntimeError("The counter did not create its output video")
+            _make_browser_compatible_video(processed_video)
+            event_count, _ = _persist_vehicle_events(
+                session_id,
+                output_dir / "vehicle_events.csv",
+            )
+            _persist_traffic_statistics(session_id, output_dir)
+            _update_camera_status(camera_id, owner_id, "offline")
+            _update_session(
+                session_id,
+                owner_id,
+                {
+                    "status": "completed",
+                    "ended_at": _utc_now(),
+                    "total_vehicles": event_count,
+                    "error_message": None,
+                },
+            )
+        except Exception as exc:
+            logger.exception("Camera processing session %s failed", session_id)
+            try:
+                _update_session(
+                    session_id,
+                    owner_id,
+                    {
+                        "status": "failed",
+                        "ended_at": _utc_now(),
+                        "error_message": str(exc)[-2000:],
+                    },
+                )
+                _update_camera_status(camera_id, owner_id, "error")
+            except Exception:
+                logger.exception(
+                    "Could not save failed camera status for session %s",
+                    session_id,
+                )
+        finally:
+            with self._lock:
+                job = self._active_camera_jobs.get(camera_id)
+                if job and job["session_id"] == session_id:
+                    self._active_camera_jobs.pop(camera_id, None)
 
 
 video_processing_manager = VideoProcessingManager()

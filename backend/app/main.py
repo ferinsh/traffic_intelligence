@@ -34,3 +34,11 @@ async def recover_interrupted_processing_sessions():
         await run_in_threadpool(mark_interrupted_sessions_failed)
     except Exception:
         logger.exception("Could not recover interrupted processing sessions")
+
+
+@app.on_event("shutdown")
+async def stop_live_camera_jobs():
+    try:
+        await run_in_threadpool(video_processing_manager.stop_all_cameras)
+    except Exception:
+        logger.exception("Could not request live camera shutdown")

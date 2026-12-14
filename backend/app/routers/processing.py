@@ -35,19 +35,96 @@ def _owned_session(session_id: UUID, user):
 def _get_owned_camera(camera_id: UUID, owner_id: str):
     return (
         supabase.table("cameras")
-        .select("id")
+        .select("id, name, source_url")
         .eq("id", str(camera_id))
         .eq("owner_id", owner_id)
         .execute()
     )
 
 
+@router.post("/cameras/{camera_id}/start", status_code=status.HTTP_202_ACCEPTED)
+async def start_camera_processing(camera_id: UUID, user=Depends(get_current_user)):
+    camera_response = await run_in_threadpool(
+        _get_owned_camera,
+        camera_id,
+        str(user.id),
+    )
+    if not camera_response.data:
+        raise HTTPException(status_code=404, detail="Camera not found")
+
+    camera = camera_response.data[0]
+    source_url = (camera.get("source_url") or "").strip()
+    if not source_url:
+        raise HTTPException(
+            status_code=400,
+            detail="Set a stream URL or webcam index on this camera first",
+        )
+
+    try:
+        session = await run_in_threadpool(
+            create_processing_session,
+            str(user.id),
+            camera_id,
+            "video",
+        )
+    except Exception as exc:
+        logger.exception("Could not create live camera processing session")
+        raise HTTPException(
+            status_code=500,
+            detail="Could not create camera processing session",
+        ) from exc
+    session_id = UUID(session["id"])
+    try:
+        video_processing_manager.start_camera(
+            session_id,
+            str(user.id),
+            camera_id,
+            source_url,
+        )
+    except RuntimeError as exc:
+        await run_in_threadpool(
+            mark_processing_session_failed,
+            session_id,
+            str(user.id),
+            str(exc),
+        )
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Could not queue live camera processing")
+        await run_in_threadpool(
+            mark_processing_session_failed,
+            session_id,
+            str(user.id),
+            "The backend could not start this camera stream.",
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Could not start camera processing",
+        ) from exc
+
+    return {
+        **_session_response(session),
+        "camera_name": camera.get("name"),
+    }
+
+
+@router.post("/cameras/{camera_id}/stop")
+def stop_camera_processing(camera_id: UUID, user=Depends(get_current_user)):
+    session_id = video_processing_manager.stop_camera(camera_id, str(user.id))
+    if session_id is None:
+        raise HTTPException(status_code=404, detail="No active session for this camera")
+    return {"session_id": session_id, "status": "stop_requested"}
+
+
 def _session_response(session):
     session_id = session["id"]
+    camera_output_marker = OUTPUT_DIR / str(session_id) / "camera_session"
     response = {
         "session_id": session_id,
         "camera_id": session.get("camera_id"),
-        "source_type": session["source_type"],
+        "source_type": (
+            "camera" if camera_output_marker.is_file() else session["source_type"]
+        ),
         "status": session["status"],
         "started_at": session.get("started_at"),
         "ended_at": session.get("ended_at"),

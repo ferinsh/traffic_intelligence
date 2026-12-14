@@ -168,6 +168,13 @@ video is served, the backend uses the FFmpeg executable from
 cached per session; this also converts outputs created before H.264 playback
 was added.
 
+Registered cameras with an OpenCV-compatible `source_url` can be started and
+stopped through the authenticated `POST /processing/cameras/{camera_id}/start`
+and `/stop` endpoints. Webcam indexes such as `0` are also accepted. A camera
+session uses the same single worker as uploaded videos; the annotated video and
+analytics are finalized and saved when the stream is stopped. The dashboard
+does not yet show a live preview or live analytics while the stream runs.
+
 Before submitting videos, run
 `backend/sql/001_processing_session_ownership.sql` in the Supabase SQL Editor.
 It adds session ownership for uploaded videos and an error message field. The
@@ -194,16 +201,17 @@ Poll `GET /processing/jobs/{session_id}` until its status is `completed` or
 `failed`. `GET /processing/sessions/{session_id}/analytics` returns paginated
 vehicle events and traffic statistics. Completed sessions include links to the
 processed video and CSV outputs. Add `camera_id` as a query parameter when the
-uploaded video belongs to one of the user's registered cameras. Video files
-remain on the backend machine in this local-development stage; live camera
-processing and Supabase Storage are later steps.
+uploaded video belongs to one of the user's registered cameras. Uploaded files
+and processed camera output remain on the backend machine in this local-
+development stage; Supabase Storage is a later step.
 
 ### 2.10 React Dashboard
 
 The dashboard is in `frontend/` and uses the authenticated FastAPI endpoints
 for login, camera management, video submission, status polling, analytics and
-output downloads. The Vite development server proxies `/api` to the backend on
-`127.0.0.1:8000`.
+output downloads. The Cameras page can configure a stream source and start or
+stop one live camera stream. The Vite development server proxies `/api` to the
+backend on `127.0.0.1:8000`.
 
 From the project root, install the frontend packages and start the dashboard:
 
@@ -404,6 +412,11 @@ Stores traffic measurements over time.
 The processing-session ownership migration is documented in
 `backend/sql/001_processing_session_ownership.sql`.
 
+The current Supabase `source_type` check rejects the value `camera`. Live
+camera sessions are stored with the accepted `video` value, while the API
+reports them as `camera` using a per-session output marker. This keeps the
+current schema unchanged.
+
 ## 6. Implementation Status and Remaining Work
 
 ### Implemented
@@ -418,6 +431,8 @@ The processing-session ownership migration is documented in
 - Per-session analytics retrieval and processed-video/CSV downloads.
 - React dashboard for login, camera management, video uploads, session status,
   charts, vehicle events, output downloads and processed-video playback.
+- Start/stop processing for one registered OpenCV-compatible camera source at
+  a time, with session analytics saved when the stream stops.
 
 ### Partially implemented
 
@@ -425,15 +440,18 @@ The processing-session ownership migration is documented in
   registration is not exposed in this application, and the dashboard keeps the
   access token only in memory.
 - **Processing manager:** video jobs run sequentially in a local in-process
-  worker. There is no durable job queue or API to start and stop camera jobs.
+  worker. There is no durable job queue or API to cancel uploaded-video jobs.
 - **Multi-camera foundation:** users can register cameras and associate an
-  uploaded-video session with one. Camera feeds are not processed or monitored.
+  uploaded-video session with one. Only one live camera stream can be processed
+  at a time; simultaneous feeds are not supported.
+- **Live camera processing:** configured camera sources can be started and
+  stopped, but there is no live video preview or live analytics feed. Results
+  are saved after stopping the stream.
 - **Analytics:** the dashboard charts one completed session at a time. There
   is no cross-session history or comparison view.
 
 ### Not implemented yet
 
-- Live webcam, CCTV or RTSP stream processing.
 - Live dashboard updates or WebSocket communication.
 - Independent start/stop controls and health monitoring for cameras.
 - Simultaneous multi-camera feeds and camera-to-camera comparisons.
@@ -453,11 +471,11 @@ Current development status:
 | 2 | Vehicle counting and traffic analytics | Completed |
 | 3 | Supabase PostgreSQL integration | Implemented for current workflows |
 | 4 | FastAPI backend | Initial endpoints implemented |
-| 5 | Processing manager | Partial: sequential local video worker |
+| 5 | Processing manager | Partial: sequential local video and camera worker |
 | 6 | React web dashboard | Initial dashboard implemented |
 | 7 | User authentication | Partial: Supabase login and protected API |
-| 8 | Live camera processing | Planned |
-| 9 | Multi-camera support | Partial: camera CRUD and video association |
+| 8 | Live camera processing | Partial: start/stop and save analytics on stop |
+| 9 | Multi-camera support | Partial: camera CRUD, one live stream at a time |
 | 10 | Integration, testing and deployment | In progress |
 
 ---

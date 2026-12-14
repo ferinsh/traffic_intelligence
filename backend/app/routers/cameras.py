@@ -18,7 +18,7 @@ def get_cameras(user=Depends(get_current_user)):
     response = (
         supabase
         .table("cameras")
-        .select("id, name, location, status, created_at")
+        .select("id, name, location, source_url, status, created_at")
         .eq("owner_id", user.id)
         .execute()
     )
@@ -39,7 +39,7 @@ def get_camera(
     response = (
         supabase
         .table("cameras")
-        .select("id, name, location, status, created_at")
+        .select("id, name, location, source_url, status, created_at")
         .eq("id", str(camera_id))
         .eq("owner_id", user.id)
         .execute()
@@ -93,6 +93,23 @@ def update_camera(
             detail="No fields provided for update"
         )
 
+    if "source_url" in update_data:
+        active_sessions = (
+            supabase
+            .table("processing_sessions")
+            .select("id")
+            .eq("camera_id", str(camera_id))
+            .eq("owner_id", user.id)
+            .in_("status", ["pending", "processing"])
+            .limit(1)
+            .execute()
+        )
+        if active_sessions.data:
+            raise HTTPException(
+                status_code=409,
+                detail="Stop camera processing before changing its stream source",
+            )
+
     response = (
         supabase
         .table("cameras")
@@ -119,6 +136,23 @@ def delete_camera(
     camera_id: UUID,
     user=Depends(get_current_user)
 ):
+
+    active_sessions = (
+        supabase
+        .table("processing_sessions")
+        .select("id")
+        .eq("camera_id", str(camera_id))
+        .eq("owner_id", user.id)
+        .in_("status", ["pending", "processing"])
+        .limit(1)
+        .execute()
+    )
+
+    if active_sessions.data:
+        raise HTTPException(
+            status_code=409,
+            detail="Stop camera processing before removing this camera",
+        )
 
     response = (
         supabase

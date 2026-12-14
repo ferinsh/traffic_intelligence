@@ -47,6 +47,7 @@ function Icon({ name, size = 19 }) {
     camera: <><rect x="3" y="6" width="13" height="12" rx="2" /><path d="m16 10 5-3v10l-5-3" /><circle cx="9.5" cy="12" r="2.5" /></>,
     upload: <><path d="M12 16V4m0 0L7 9m5-5 5 5" /><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3" /></>,
     play: <><path d="m8 5 11 7-11 7z" /></>,
+    stop: <><rect x="6" y="6" width="12" height="12" rx="1.5" /></>,
     chart: <><path d="M4 19V5m0 14h17" /><path d="m7 15 4-4 3 2 5-6" /><path d="M16 7h3v3" /></>,
     clock: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>,
     plus: <><path d="M12 5v14M5 12h14" /></>,
@@ -169,16 +170,18 @@ function StatusPill({ status }) {
 function CameraForm({ camera, onClose, onSave, busy }) {
   const [name, setName] = useState(camera?.name || "");
   const [location, setLocation] = useState(camera?.location || "");
-  const [sourceUrl, setSourceUrl] = useState("");
+  const [sourceUrl, setSourceUrl] = useState(camera?.source_url || "");
   return (
     <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
-      <form className="modal-card" onSubmit={(event) => { event.preventDefault(); onSave({ name, location: location || null, ...(!camera && sourceUrl ? { source_url: sourceUrl } : {}) }); }}>
+      <form className="modal-card" onSubmit={(event) => { event.preventDefault(); onSave({ name, location: location || null, source_url: sourceUrl.trim() || null }); }}>
         <div className="modal-heading"><div><div className="eyebrow">CAMERA SETUP</div><h2>{camera ? "Edit camera" : "Add a camera"}</h2></div><button className="icon-button" type="button" onClick={onClose} aria-label="Close"><Icon name="close" /></button></div>
         <label className="field-label" htmlFor="camera-name">Camera name</label>
         <input id="camera-name" required maxLength={100} value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. North Gate" />
         <label className="field-label" htmlFor="camera-location">Location</label>
         <input id="camera-location" maxLength={255} value={location} onChange={(e) => setLocation(e.target.value)} placeholder="Street, junction, or area" />
-        {!camera && <><label className="field-label" htmlFor="camera-source">Source URL <span className="optional">optional</span></label><input id="camera-source" value={sourceUrl} onChange={(e) => setSourceUrl(e.target.value)} placeholder="RTSP URL or local source" /><p className="helper-copy">Registering a source does not start live processing.</p></>}
+        <label className="field-label" htmlFor="camera-source">Stream source <span className="optional">optional</span></label>
+        <input id="camera-source" value={sourceUrl} onChange={(e) => setSourceUrl(e.target.value)} placeholder="RTSP URL, HTTP stream, or webcam index (0)" />
+        <p className="helper-copy">Start processing from the camera card. A single stream can run at a time.</p>
         <div className="modal-actions"><button className="button button-quiet" type="button" onClick={onClose}>Cancel</button><button className="button button-primary" disabled={busy}>{busy ? "Saving…" : camera ? "Save changes" : "Add camera"}</button></div>
       </form>
     </div>
@@ -259,11 +262,17 @@ function App() {
       try {
         const updated = await requestJson(`/processing/jobs/${session.session_id}`, { token: authToken });
         if (cancelled) return;
-        setSession(updated);
+        setSession((current) => ({
+          ...updated,
+          input_filename: current?.input_filename,
+          camera_name: current?.camera_name,
+        }));
         if (updated.status === "completed") {
           await loadAnalytics(updated.session_id);
+          await loadCameras();
         } else if (updated.status === "failed") {
           setError(updated.error || "Video processing failed");
+          await loadCameras();
         }
       } catch (err) {
         if (!cancelled) setError(err.message);
@@ -272,7 +281,7 @@ function App() {
     const timer = window.setInterval(poll, 2500);
     poll();
     return () => { cancelled = true; window.clearInterval(timer); };
-  }, [authToken, session?.session_id, session?.status, loadAnalytics, loadProcessedVideo]);
+  }, [authToken, session?.session_id, session?.status, loadAnalytics, loadCameras, loadProcessedVideo]);
 
   useEffect(() => {
     if (!toast) return undefined;
@@ -369,6 +378,36 @@ function App() {
     }
   }
 
+  async function controlCamera(camera) {
+    const activeSession = session?.camera_id === camera.id
+      && ["pending", "processing"].includes(session.status);
+    const shouldStop = activeSession || camera.status === "online";
+    setError("");
+    try {
+      if (shouldStop) {
+        await requestJson(`/processing/cameras/${camera.id}/stop`, {
+          method: "POST",
+          token: authToken,
+        });
+        setToast(`Stopping ${camera.name}…`);
+      } else {
+        const created = await requestJson(`/processing/cameras/${camera.id}/start`, {
+          method: "POST",
+          token: authToken,
+        });
+        setAnalytics({ vehicle_events: [], traffic_statistics: [] });
+        if (videoObjectUrl) URL.revokeObjectURL(videoObjectUrl);
+        setVideoObjectUrl("");
+        setSession(created);
+        setView("overview");
+        setToast(`${camera.name} stream started.`);
+      }
+      await loadCameras();
+    } catch (err) {
+      setError(err.message || `Could not ${shouldStop ? "stop" : "start"} camera processing`);
+    }
+  }
+
   async function removeCamera(camera) {
     if (!window.confirm(`Remove “${camera.name}”?`)) return;
     try {
@@ -434,7 +473,7 @@ function App() {
                 <button className="button button-primary analyze-button" disabled={!file || isUploading || processing}>{isUploading ? "Uploading…" : processing ? "Processing…" : <><Icon name="play" size={16} /> Analyze video</>}</button>
               </form>
 
-              {processing && <section className="processing-banner"><div className="processing-spinner" /><div><b>Analyzing {session.input_filename || "your video"}</b><p>The video is queued for the CV worker. This page updates automatically.</p></div><span className={`job-status ${session.status}`}>{session.status}</span></section>}
+              {processing && <section className="processing-banner"><div className="processing-spinner" /><div><b>{session.source_type === "camera" ? `Processing ${session.camera_name || "live camera"}` : `Analyzing ${session.input_filename || "your video"}`}</b><p>{session.source_type === "camera" ? "The camera stream is being analyzed. Stop it from the Cameras page to save the results." : "The video is queued for the CV worker. This page updates automatically."}</p></div><span className={`job-status ${session.status}`}>{session.status}</span></section>}
 
               {session?.status === "failed" && <section className="processing-banner failed-banner"><div className="failed-icon">!</div><div><b>Analysis could not be completed</b><p>{session.error || "Review the processing log and try another video."}</p></div><span className="job-status failed">failed</span></section>}
 
@@ -459,9 +498,51 @@ function App() {
             </>
           ) : (
             <>
-              <section className="page-heading"><div><div className="eyebrow"><span className="eyebrow-dot" /> CAMERA DIRECTORY</div><h1>Your cameras</h1><p>Manage camera records and associate uploaded footage with a location.</p></div><button className="button button-primary" onClick={() => setCameraModal({})}><Icon name="plus" size={17} /> Add camera</button></section>
-              <section className="camera-summary"><div className="camera-summary-icon"><Icon name="camera" size={22} /></div><div><b>{cameras.length} registered {cameras.length === 1 ? "camera" : "cameras"}</b><p>Camera sources are registered here. Live stream processing is a later milestone.</p></div><div className="camera-summary-status"><span className="green-dot" /> API connected</div></section>
-              {cameras.length ? <section className="camera-grid">{cameras.map((camera) => <article className="camera-card" key={camera.id}><div className="camera-card-top"><div className="camera-card-icon"><Icon name="camera" size={20} /></div><StatusPill status={camera.status} /></div><h2>{camera.name}</h2><p className="camera-location">{camera.location || "Location not set"}</p><div className="camera-card-meta"><span>ADDED {camera.created_at ? new Date(camera.created_at).toLocaleDateString() : "—"}</span><span className="camera-id">{camera.id.slice(0, 8)}</span></div><div className="camera-card-actions"><button onClick={() => setCameraModal(camera)}><Icon name="edit" size={15} /> Edit</button><button className="danger-action" onClick={() => removeCamera(camera)}><Icon name="trash" size={15} /> Remove</button></div></article>)}</section> : <div className="empty-cameras"><div className="empty-camera-art"><span /><i /><b /></div><h2>No cameras registered</h2><p>Add a camera record to associate it with uploaded traffic footage.</p><button className="button button-primary" onClick={() => setCameraModal({})}><Icon name="plus" size={17} /> Add your first camera</button></div>}
+              <section className="page-heading"><div><div className="eyebrow"><span className="eyebrow-dot" /> CAMERA DIRECTORY</div><h1>Your cameras</h1><p>Manage stream sources and start or stop live traffic analysis.</p></div><button className="button button-primary" onClick={() => setCameraModal({})}><Icon name="plus" size={17} /> Add camera</button></section>
+              <section className="camera-summary"><div className="camera-summary-icon"><Icon name="camera" size={22} /></div><div><b>{cameras.length} registered {cameras.length === 1 ? "camera" : "cameras"}</b><p>One live stream can run at a time and shares the video analysis worker.</p></div><div className="camera-summary-status"><span className="green-dot" /> API connected</div></section>
+              {cameras.length ? (
+                <section className="camera-grid">
+                  {cameras.map((camera) => {
+                    const active = session?.camera_id === camera.id && processing;
+                    const running = active || camera.status === "online";
+                    return (
+                      <article className="camera-card" key={camera.id}>
+                        <div className="camera-card-top">
+                          <div className="camera-card-icon"><Icon name="camera" size={20} /></div>
+                          <StatusPill status={camera.status} />
+                        </div>
+                        <h2>{camera.name}</h2>
+                        <p className="camera-location">{camera.location || "Location not set"}</p>
+                        <div className="camera-card-meta">
+                          <span>ADDED {camera.created_at ? new Date(camera.created_at).toLocaleDateString() : "—"}</span>
+                          <span className="camera-id">{camera.id.slice(0, 8)}</span>
+                        </div>
+                        <div className="camera-card-actions">
+                          <button disabled={!running && !camera.source_url} onClick={() => controlCamera(camera)}>
+                            <Icon name={running ? "stop" : "play"} size={15} />
+                            {running ? "Stop stream" : "Start stream"}
+                          </button>
+                          <button disabled={running} onClick={() => setCameraModal(camera)}>
+                            <Icon name="edit" size={15} /> Edit
+                          </button>
+                          <button className="danger-action" disabled={running} onClick={() => removeCamera(camera)}>
+                            <Icon name="trash" size={15} /> Remove
+                          </button>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </section>
+              ) : (
+                <div className="empty-cameras">
+                  <div className="empty-camera-art"><span /><i /><b /></div>
+                  <h2>No cameras registered</h2>
+                  <p>Add a camera source to start live traffic processing.</p>
+                  <button className="button button-primary" onClick={() => setCameraModal({})}>
+                    <Icon name="plus" size={17} /> Add your first camera
+                  </button>
+                </div>
+              )}
             </>
           )}
           <footer className="page-footer"><span>Traffic Intelligence</span><span>YOLO26m <i /> ByteTrack <i /> SegFormer B2</span></footer>

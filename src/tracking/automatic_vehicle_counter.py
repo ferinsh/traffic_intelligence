@@ -20,6 +20,8 @@ from collections import defaultdict
 # ==========================================
 
 VIDEO_PATH = os.getenv("TRAFFIC_VIDEO_PATH", "data/videos/traffic.mp4")
+VIDEO_SOURCE = int(VIDEO_PATH) if VIDEO_PATH.isdecimal() else VIDEO_PATH
+STOP_FILE_PATH = os.getenv("TRAFFIC_STOP_FILE")
 OUTPUT_PATH = os.getenv(
     "TRAFFIC_OUTPUT_PATH", "data/output/automatic_counted_traffic.mp4"
 )
@@ -85,7 +87,7 @@ if road_class_id is None:
 # LOAD VIDEO AND READ FIRST FRAME
 # ==========================================
 
-cap = cv2.VideoCapture(VIDEO_PATH)
+cap = cv2.VideoCapture(VIDEO_SOURCE)
 
 if not cap.isOpened():
     raise RuntimeError("Could not open input video.")
@@ -97,6 +99,14 @@ if not ret:
 
 height, width = first_frame.shape[:2]
 
+initial_frames = [first_frame]
+if STOP_FILE_PATH:
+    # Live streams can deliver a stale/blank first frame while the camera settles.
+    for _ in range(4):
+        sample_ok, sample_frame = cap.read()
+        if sample_ok:
+            initial_frames.append(sample_frame)
+
 cap.release()
 
 
@@ -106,69 +116,61 @@ cap.release()
 
 print("\nDetecting road...")
 
-rgb_frame = cv2.cvtColor(
-    first_frame,
-    cv2.COLOR_BGR2RGB
-)
-
-inputs = processor(
-    images=rgb_frame,
-    return_tensors="pt"
-)
-
-segmentation_device = next(
-    segmentation_model.parameters()
-).device
-
-inputs = {
-    key: value.to(segmentation_device)
-    for key, value in inputs.items()
-}
-
-with torch.inference_mode():
-    outputs = segmentation_model(**inputs)
-
-logits = interpolate(
-    outputs.logits,
-    size=(height, width),
-    mode="bilinear",
-    align_corners=False
-)
-
-prediction = logits.argmax(dim=1)[0]
-
-road_mask = (
-    prediction == road_class_id
-).cpu().numpy().astype(np.uint8)
-
-
-# ==========================================
-# CLEAN ROAD MASK
-# ==========================================
-
+best_frame = None
+best_road_mask = None
+best_road_area = 0
+segmentation_device = next(segmentation_model.parameters()).device
 kernel = np.ones((9, 9), np.uint8)
 
-road_mask = cv2.morphologyEx(
-    road_mask,
-    cv2.MORPH_CLOSE,
-    kernel
-)
+for candidate_frame in initial_frames:
+    candidate_height, candidate_width = candidate_frame.shape[:2]
+    rgb_frame = cv2.cvtColor(candidate_frame, cv2.COLOR_BGR2RGB)
+    inputs = processor(images=rgb_frame, return_tensors="pt")
+    inputs = {key: value.to(segmentation_device) for key, value in inputs.items()}
 
-num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
-    road_mask,
-    connectivity=8
-)
+    with torch.inference_mode():
+        outputs = segmentation_model(**inputs)
 
-if num_labels <= 1:
+    logits = interpolate(
+        outputs.logits,
+        size=(candidate_height, candidate_width),
+        mode="bilinear",
+        align_corners=False,
+    )
+    prediction = logits.argmax(dim=1)[0]
+    candidate_road_mask = (prediction == road_class_id).cpu().numpy().astype(np.uint8)
+    candidate_road_mask = cv2.morphologyEx(
+        candidate_road_mask,
+        cv2.MORPH_CLOSE,
+        kernel,
+    )
+
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+        candidate_road_mask,
+        connectivity=8,
+    )
+    if num_labels <= 1:
+        continue
+
+    largest_label = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
+    candidate_road_mask = (labels == largest_label).astype(np.uint8)
+    candidate_road_area = int(np.count_nonzero(candidate_road_mask))
+    if candidate_road_area > best_road_area:
+        best_frame = candidate_frame
+        best_road_mask = candidate_road_mask
+        best_road_area = candidate_road_area
+
+if best_frame is None or best_road_area < 100:
+    if STOP_FILE_PATH:
+        raise RuntimeError(
+            f"No road detected in {len(initial_frames)} initial camera frames "
+            f"({width}x{height}). Confirm the stream shows a clear view of a road."
+        )
     raise RuntimeError("No road detected.")
 
-largest_label = 1 + np.argmax(
-    stats[1:, cv2.CC_STAT_AREA]
-)
-
-road_mask = (
-    labels == largest_label
-).astype(np.uint8)
+first_frame = best_frame
+height, width = first_frame.shape[:2]
+road_mask = best_road_mask
 
 ys, xs = np.where(road_mask == 1)
 
@@ -296,7 +298,7 @@ model = YOLO(DETECTION_MODEL)
 # PREPARE OUTPUT VIDEO
 # ==========================================
 
-cap = cv2.VideoCapture(VIDEO_PATH)
+cap = cv2.VideoCapture(VIDEO_SOURCE)
 
 fps = cap.get(cv2.CAP_PROP_FPS)
 
@@ -393,6 +395,10 @@ print("\nStarting vehicle tracking and counting...")
 frame_number = 0
 
 while True:
+
+    if STOP_FILE_PATH and frame_number > 0 and Path(STOP_FILE_PATH).is_file():
+        print("Processing stop requested.")
+        break
 
     ret, frame = cap.read()
 
