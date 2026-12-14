@@ -194,6 +194,7 @@ function App() {
   const [cameras, setCameras] = useState([]);
   const [session, setSession] = useState(null);
   const [analytics, setAnalytics] = useState({ vehicle_events: [], traffic_statistics: [] });
+  const [liveProgress, setLiveProgress] = useState(null);
   const [videoObjectUrl, setVideoObjectUrl] = useState("");
   const [selectedCameraId, setSelectedCameraId] = useState("");
   const [file, setFile] = useState(null);
@@ -262,8 +263,24 @@ function App() {
       try {
         const updated = await requestJson(`/processing/jobs/${session.session_id}`, { token: authToken });
         if (cancelled) return;
+        let progress = null;
+        if (updated.source_type === "camera" && ["pending", "processing"].includes(updated.status)) {
+          progress = await requestJson(
+            `/processing/sessions/${session.session_id}/live-analytics`,
+            { token: authToken },
+          );
+          if (cancelled) return;
+          setLiveProgress(progress);
+          setAnalytics({
+            vehicle_events: progress.vehicle_events || [],
+            traffic_statistics: progress.traffic_statistics || [],
+          });
+        } else if (updated.status === "completed") {
+          setLiveProgress(null);
+        }
         setSession((current) => ({
           ...updated,
+          total_vehicles: progress?.total_vehicles ?? updated.total_vehicles,
           input_filename: current?.input_filename,
           camera_name: current?.camera_name,
         }));
@@ -289,6 +306,8 @@ function App() {
     return () => window.clearTimeout(timeout);
   }, [toast]);
 
+  const processing = session && ["queued", "pending", "processing"].includes(session.status);
+  const completed = session?.status === "completed";
   const eventCounts = useMemo(() => {
     const result = { car: 0, motorcycle: 0, bus: 0, truck: 0 };
     for (const event of analytics.vehicle_events) if (event.vehicle_type in result) result[event.vehicle_type] += 1;
@@ -299,6 +318,13 @@ function App() {
   const flowChartValues = flowRows.map((row) => ({ time: row.video_time_seconds, value: row.cars + row.motorcycles + row.buses + row.trucks }));
   const congestionChartValues = congestionRows.map((row) => ({ time: row.video_time_seconds, value: row.visible_vehicles }));
   const highSamples = congestionRows.filter((row) => row.congestion_level === "High").length;
+  const liveCameraProcessing = session?.source_type === "camera" && processing;
+  const showAnalytics = completed || liveCameraProcessing;
+  const chartReady = (completed && !isLoadingAnalytics)
+    || (liveCameraProcessing && analytics.traffic_statistics.length > 0);
+  const displayedVehicleCounts = liveCameraProcessing
+    ? liveProgress?.vehicle_counts || eventCounts
+    : eventCounts;
   async function handleLogin(credentials) {
     setAuth(credentials);
     setError("");
@@ -309,6 +335,7 @@ function App() {
     setCameras([]);
     setSession(null);
     setAnalytics({ vehicle_events: [], traffic_statistics: [] });
+    setLiveProgress(null);
     setSelectedCameraId("");
     if (videoObjectUrl) URL.revokeObjectURL(videoObjectUrl);
     setVideoObjectUrl("");
@@ -324,6 +351,7 @@ function App() {
     setIsUploading(true);
     setError("");
     setAnalytics({ vehicle_events: [], traffic_statistics: [] });
+    setLiveProgress(null);
     if (videoObjectUrl) URL.revokeObjectURL(videoObjectUrl);
     setVideoObjectUrl("");
     try {
@@ -396,6 +424,7 @@ function App() {
           token: authToken,
         });
         setAnalytics({ vehicle_events: [], traffic_statistics: [] });
+        setLiveProgress(null);
         if (videoObjectUrl) URL.revokeObjectURL(videoObjectUrl);
         setVideoObjectUrl("");
         setSession(created);
@@ -436,8 +465,6 @@ function App() {
 
   if (!auth) return <Login onLogin={handleLogin} />;
 
-  const processing = session && ["queued", "pending", "processing"].includes(session.status);
-  const completed = session?.status === "completed";
   const recentEvents = analytics.vehicle_events.slice(-8).reverse();
 
   return (
@@ -478,20 +505,20 @@ function App() {
               {session?.status === "failed" && <section className="processing-banner failed-banner"><div className="failed-icon">!</div><div><b>Analysis could not be completed</b><p>{session.error || "Review the processing log and try another video."}</p></div><span className="job-status failed">failed</span></section>}
 
               <section className="stats-grid">
-                <StatCard icon="car" label="Vehicles counted" value={completed ? session.total_vehicles : "—"} note={completed ? "Unique line crossings" : "Run an analysis to see counts"} tone="mint" />
-                <StatCard icon="chart" label="Cars" value={completed ? eventCounts.car : "—"} note="Vehicle events" tone="blue" />
-                <StatCard icon="camera" label="Other vehicles" value={completed ? eventCounts.bus + eventCounts.truck + eventCounts.motorcycle : "—"} note={completed ? `${eventCounts.bus} buses · ${eventCounts.truck} trucks · ${eventCounts.motorcycle} motorcycles` : "Buses, trucks, motorcycles"} tone="sand" />
-                <StatCard icon="clock" label="High congestion samples" value={completed ? highSamples : "—"} note={completed ? `Across ${congestionRows.length} one-second samples` : "Density-based classification"} tone="rose" />
+                <StatCard icon="car" label="Vehicles counted" value={showAnalytics ? session.total_vehicles : "—"} note={liveCameraProcessing ? "Unique crossings · live" : completed ? "Unique line crossings" : "Run an analysis to see counts"} tone="mint" />
+                <StatCard icon="chart" label="Cars" value={showAnalytics ? displayedVehicleCounts.car : "—"} note={liveCameraProcessing ? "Crossings · live" : "Vehicle events"} tone="blue" />
+                <StatCard icon="camera" label="Other vehicles" value={showAnalytics ? displayedVehicleCounts.bus + displayedVehicleCounts.truck + displayedVehicleCounts.motorcycle : "—"} note={liveCameraProcessing ? `${displayedVehicleCounts.bus} buses · ${displayedVehicleCounts.truck} trucks · ${displayedVehicleCounts.motorcycle} motorcycles` : completed ? `${eventCounts.bus} buses · ${eventCounts.truck} trucks · ${eventCounts.motorcycle} motorcycles` : "Buses, trucks, motorcycles"} tone="sand" />
+                <StatCard icon="clock" label="High congestion samples" value={showAnalytics ? liveProgress?.high_congestion_samples ?? highSamples : "—"} note={liveCameraProcessing ? `Across ${liveProgress?.traffic_statistics?.filter((row) => row.congestion_level != null).length || 0} live samples` : completed ? `Across ${congestionRows.length} one-second samples` : "Density-based classification"} tone="rose" />
               </section>
 
               <section className="analysis-grid">
-                <article className="panel chart-panel"><div className="panel-heading"><div><div className="eyebrow">TRAFFIC FLOW</div><h2>Vehicles per minute</h2></div><span className="panel-unit">video time</span></div>{completed && !isLoadingAnalytics ? <LineChart values={flowChartValues} color="#378b72" fill="rgba(55,139,114,.13)" emptyText="No flow samples were recorded." /> : <div className="chart-placeholder"><span className="placeholder-chart"><i /><i /><i /><i /><i /><i /></span><p>{isLoadingAnalytics ? "Loading traffic flow…" : "Flow analytics appear after your first video."}</p></div>}{completed && flowRows.length > 0 && <div className="flow-summary"><span><i className="legend-dot flow-dot" /> Per-minute totals</span><b>{flowRows.reduce((sum, row) => sum + row.cars + row.motorcycles + row.buses + row.trucks, 0)} <small>vehicles</small></b></div>}</article>
-                <article className="panel chart-panel"><div className="panel-heading"><div><div className="eyebrow">ROAD DENSITY</div><h2>Visible vehicles</h2></div><span className="panel-unit">vehicles / second</span></div>{completed && !isLoadingAnalytics ? <LineChart values={congestionChartValues} color="#c78149" fill="rgba(199,129,73,.14)" emptyText="No congestion samples were recorded." /> : <div className="chart-placeholder"><span className="placeholder-chart warm"><i /><i /><i /><i /><i /><i /></span><p>{isLoadingAnalytics ? "Loading congestion samples…" : "Density samples appear after analysis."}</p></div>}{completed && congestionRows.length > 0 && <div className="congestion-legend"><span><i className="legend-dot low-dot" /> Low</span><span><i className="legend-dot moderate-dot" /> Moderate</span><span><i className="legend-dot high-dot" /> High</span><b>{congestionRows.length} samples</b></div>}</article>
+                <article className="panel chart-panel"><div className="panel-heading"><div><div className="eyebrow">TRAFFIC FLOW</div><h2>Vehicles per minute</h2></div><span className="panel-unit">video time</span></div>{chartReady ? <LineChart values={flowChartValues} color="#378b72" fill="rgba(55,139,114,.13)" emptyText="No flow samples were recorded." /> : <div className="chart-placeholder"><span className="placeholder-chart"><i /><i /><i /><i /><i /><i /></span><p>{isLoadingAnalytics ? "Loading traffic flow…" : liveCameraProcessing ? "Waiting for live traffic samples…" : "Flow analytics appear after your first video."}</p></div>}{showAnalytics && flowRows.length > 0 && <div className="flow-summary"><span><i className="legend-dot flow-dot" /> {liveCameraProcessing ? "Live per-minute totals" : "Per-minute totals"}</span><b>{flowRows.reduce((sum, row) => sum + row.cars + row.motorcycles + row.buses + row.trucks, 0)} <small>vehicles</small></b></div>}</article>
+                <article className="panel chart-panel"><div className="panel-heading"><div><div className="eyebrow">ROAD DENSITY</div><h2>Visible vehicles</h2></div><span className="panel-unit">vehicles / second</span></div>{chartReady ? <LineChart values={congestionChartValues} color="#c78149" fill="rgba(199,129,73,.14)" emptyText="No congestion samples were recorded." /> : <div className="chart-placeholder"><span className="placeholder-chart warm"><i /><i /><i /><i /><i /><i /></span><p>{isLoadingAnalytics ? "Loading congestion samples…" : liveCameraProcessing ? "Waiting for live density samples…" : "Density samples appear after analysis."}</p></div>}{showAnalytics && congestionRows.length > 0 && <div className="congestion-legend"><span><i className="legend-dot low-dot" /> Low</span><span><i className="legend-dot moderate-dot" /> Moderate</span><span><i className="legend-dot high-dot" /> High</span><b>{congestionRows.length} samples</b></div>}</article>
               </section>
 
               <section className="lower-grid">
                 <article className="panel video-panel"><div className="panel-heading"><div><div className="eyebrow">PROCESSED FOOTAGE</div><h2>{completed ? session.input_filename || "Video analysis" : "Video preview"}</h2></div>{completed && <span className="complete-badge"><Icon name="check" size={14} /> Complete</span>}</div>{videoObjectUrl ? <video className="processed-video" controls preload="metadata" src={videoObjectUrl} /> : <div className="video-empty"><div className="video-frame"><span className="frame-corner top-left" /><span className="frame-corner top-right" /><span className="frame-corner bottom-left" /><span className="frame-corner bottom-right" /><div className="road-lines"><i /><i /><i /></div><div className="vehicle-box box-one" /><div className="vehicle-box box-two" /><div className="video-center-icon"><Icon name="play" size={20} /></div><span className="video-time">00:00 / —</span></div><p>{completed ? (isLoadingVideo ? "Loading protected video…" : "Load the processed video when you're ready to review it.") : "Your annotated video will appear here after processing."}</p>{completed && !isLoadingVideo && <button className="video-load-button" onClick={() => loadProcessedVideo(session.session_id).catch((err) => setError(err.message))}><Icon name="play" size={15} /> Load processed video</button>}</div>}{completed && <div className="download-row"><button onClick={() => downloadOutput(`/processing/jobs/${session.session_id}/traffic-flow`, "traffic_flow.csv")}><Icon name="download" size={16} /> Traffic flow CSV</button><button onClick={() => downloadOutput(`/processing/jobs/${session.session_id}/vehicle-events`, "vehicle_events.csv")}><Icon name="download" size={16} /> Vehicle events CSV</button><button onClick={() => downloadOutput(`/processing/jobs/${session.session_id}/congestion`, "congestion_analysis.csv")}><Icon name="download" size={16} /> Congestion CSV</button></div>}</article>
-                <article className="panel events-panel"><div className="panel-heading"><div><div className="eyebrow">CROSSING LOG</div><h2>Recent vehicle events</h2></div><span className="event-count">{completed ? analytics.vehicle_events.length : 0}</span></div>{recentEvents.length ? <div className="event-list">{recentEvents.map((event) => <div className="event-row" key={event.id}><span className={`vehicle-avatar ${event.vehicle_type}`}><Icon name="car" size={16} /></span><span className="event-name"><b>{capitalize(event.vehicle_type)}</b><small>Tracking ID {event.tracking_id}</small></span><span className="event-time">{formatVideoTime(event.video_time_seconds)}</span><span className="confidence">{Math.round(event.confidence * 100)}%</span></div>)}</div> : <div className="events-empty"><div className="empty-icon"><Icon name="file" /></div><b>No vehicle events yet</b><p>Crossing events from your latest analysis will show here.</p></div>}<div className="panel-foot"><span>Detection and tracking by YOLO26m + ByteTrack</span><span className="green-dot" /></div></article>
+                <article className="panel events-panel"><div className="panel-heading"><div><div className="eyebrow">CROSSING LOG</div><h2>Recent vehicle events</h2></div><span className="event-count">{showAnalytics ? (liveCameraProcessing ? liveProgress?.total_vehicles || 0 : analytics.vehicle_events.length) : 0}</span></div>{recentEvents.length ? <div className="event-list">{recentEvents.map((event) => <div className="event-row" key={event.id}><span className={`vehicle-avatar ${event.vehicle_type}`}><Icon name="car" size={16} /></span><span className="event-name"><b>{capitalize(event.vehicle_type)}</b><small>Tracking ID {event.tracking_id}</small></span><span className="event-time">{formatVideoTime(event.video_time_seconds)}</span><span className="confidence">{Math.round(event.confidence * 100)}%</span></div>)}</div> : <div className="events-empty"><div className="empty-icon"><Icon name="file" /></div><b>No vehicle events yet</b><p>{liveCameraProcessing ? "Live crossing events will appear here." : "Crossing events from your latest analysis will show here."}</p></div>}<div className="panel-foot"><span>Detection and tracking by YOLO26m + ByteTrack</span><span className="green-dot" /></div></article>
               </section>
 
               {session && <div className="session-caption"><Icon name="clock" size={14} /> Session {session.session_id} <span>·</span> {session.source_type === "video" ? "Uploaded video" : session.source_type}</div>}

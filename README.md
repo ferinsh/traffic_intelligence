@@ -172,8 +172,10 @@ Registered cameras with an OpenCV-compatible `source_url` can be started and
 stopped through the authenticated `POST /processing/cameras/{camera_id}/start`
 and `/stop` endpoints. Webcam indexes such as `0` are also accepted. A camera
 session uses the same single worker as uploaded videos; the annotated video and
-analytics are finalized and saved when the stream is stopped. The dashboard
-does not yet show a live preview or live analytics while the stream runs.
+analytics are finalized and saved when the stream is stopped. While it runs,
+the dashboard polls an authenticated live-analytics endpoint for counts,
+recent crossing events and a rolling five-minute congestion chart. It does not
+yet show a live video preview.
 
 Before submitting videos, run
 `backend/sql/001_processing_session_ownership.sql` in the Supabase SQL Editor.
@@ -445,8 +447,9 @@ current schema unchanged.
   uploaded-video session with one. Only one live camera stream can be processed
   at a time; simultaneous feeds are not supported.
 - **Live camera processing:** configured camera sources can be started and
-  stopped, but there is no live video preview or live analytics feed. Results
-  are saved after stopping the stream.
+  stopped, and live counts, crossing events and recent congestion samples are
+  shown in the dashboard. There is no live video preview; the full analytics
+  and processed video are finalized after stopping the stream.
 - **Analytics:** the dashboard charts one completed session at a time. There
   is no cross-session history or comparison view.
 
@@ -474,7 +477,7 @@ Current development status:
 | 5 | Processing manager | Partial: sequential local video and camera worker |
 | 6 | React web dashboard | Initial dashboard implemented |
 | 7 | User authentication | Partial: Supabase login and protected API |
-| 8 | Live camera processing | Partial: start/stop and save analytics on stop |
+| 8 | Live camera processing | Partial: start/stop with live analytics; no preview |
 | 9 | Multi-camera support | Partial: camera CRUD, one live stream at a time |
 | 10 | Integration, testing and deployment | In progress |
 

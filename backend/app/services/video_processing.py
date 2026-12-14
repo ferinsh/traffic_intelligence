@@ -438,6 +438,9 @@ class VideoProcessingManager:
                         output_dir / "congestion_analysis.csv"
                     ),
                     "TRAFFIC_STOP_FILE": str(stop_path),
+                    "TRAFFIC_PROGRESS_PATH": str(
+                        output_dir / "live_progress.json"
+                    ),
                 }
             )
             log_path = output_dir / "processing.log"

@@ -11,6 +11,7 @@ from transformers import (
 from torch.nn.functional import interpolate
 
 import csv
+import json
 import os
 from collections import defaultdict
 
@@ -22,6 +23,7 @@ from collections import defaultdict
 VIDEO_PATH = os.getenv("TRAFFIC_VIDEO_PATH", "data/videos/traffic.mp4")
 VIDEO_SOURCE = int(VIDEO_PATH) if VIDEO_PATH.isdecimal() else VIDEO_PATH
 STOP_FILE_PATH = os.getenv("TRAFFIC_STOP_FILE")
+PROGRESS_PATH = os.getenv("TRAFFIC_PROGRESS_PATH")
 OUTPUT_PATH = os.getenv(
     "TRAFFIC_OUTPUT_PATH", "data/output/automatic_counted_traffic.mp4"
 )
@@ -386,6 +388,54 @@ def classify_congestion(vehicle_count):
     else:
         return "High"
 
+
+def write_live_progress(video_second, visible_vehicle_count, congestion_level):
+    if not PROGRESS_PATH:
+        return
+
+    traffic_statistics = []
+    first_minute = max(0, video_second // 60 - 59)
+    for minute in range(first_minute, video_second // 60 + 1):
+        class_counts = minute_class_counts[minute]
+        traffic_statistics.append({
+            "video_time_seconds": minute * 60,
+            "visible_vehicles": 0,
+            "cars": class_counts["car"],
+            "motorcycles": class_counts["motorcycle"],
+            "buses": class_counts["bus"],
+            "trucks": class_counts["truck"],
+            "congestion_level": None,
+        })
+
+    traffic_statistics.extend(congestion_records[-300:])
+    recent_events = [
+        {
+            "id": f"{event['track_id']}-{event['video_time_seconds']}",
+            "tracking_id": event["track_id"],
+            "vehicle_type": event["vehicle_type"],
+            "confidence": event["confidence"],
+            "video_time_seconds": event["video_time_seconds"],
+        }
+        for event in vehicle_events[-50:]
+    ]
+    progress = {
+        "video_time_seconds": video_second,
+        "total_vehicles": total_count,
+        "vehicle_counts": counts,
+        "visible_vehicles": visible_vehicle_count,
+        "congestion_level": congestion_level,
+        "high_congestion_samples": sum(
+            row["congestion_level"] == "High" for row in congestion_records
+        ),
+        "vehicle_events": recent_events,
+        "traffic_statistics": traffic_statistics,
+    }
+    progress_path = Path(PROGRESS_PATH)
+    progress_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = progress_path.with_name(f"{progress_path.name}.tmp")
+    temporary_path.write_text(json.dumps(progress), encoding="utf-8")
+    temporary_path.replace(progress_path)
+
 # ==========================================
 # PROCESS VIDEO
 # ==========================================
@@ -393,6 +443,9 @@ def classify_congestion(vehicle_count):
 print("\nStarting vehicle tracking and counting...")
 
 frame_number = 0
+last_progress_second = -1
+visible_vehicle_count = 0
+congestion_level = "Low"
 
 while True:
 
@@ -610,6 +663,14 @@ while True:
         y_offset += 22
 
     writer.write(frame)
+
+    if current_second != last_progress_second:
+        write_live_progress(
+            current_second,
+            visible_vehicle_count,
+            congestion_level,
+        )
+        last_progress_second = current_second
 
     if frame_number % 100 == 0:
         print(f"Processed {frame_number} frames.")

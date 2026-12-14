@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 import logging
 from uuid import UUID, uuid4
 
@@ -275,6 +276,45 @@ def get_session_analytics(
         "vehicle_events": events.data,
         "traffic_statistics": statistics.data,
     }
+
+
+@router.get("/sessions/{session_id}/live-analytics")
+def get_live_session_analytics(session_id: UUID, user=Depends(get_current_user)):
+    session = _owned_session(session_id, user)
+    camera_session_marker = OUTPUT_DIR / str(session_id) / "camera_session"
+    if not camera_session_marker.is_file():
+        raise HTTPException(
+            status_code=409,
+            detail="Live analytics are only available for camera sessions",
+        )
+    if session["status"] not in {"pending", "processing"}:
+        raise HTTPException(
+            status_code=409,
+            detail="Live analytics are only available while the session is active",
+        )
+
+    progress_path = OUTPUT_DIR / str(session_id) / "live_progress.json"
+    progress = {
+        "video_time_seconds": 0,
+        "total_vehicles": 0,
+        "vehicle_counts": {"car": 0, "motorcycle": 0, "bus": 0, "truck": 0},
+        "visible_vehicles": 0,
+        "congestion_level": "Low",
+        "high_congestion_samples": 0,
+        "vehicle_events": [],
+        "traffic_statistics": [],
+    }
+    if progress_path.is_file():
+        try:
+            progress = json.loads(progress_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.exception("Could not read live analytics for session %s", session_id)
+            raise HTTPException(
+                status_code=503,
+                detail="Live analytics are temporarily unavailable",
+            ) from exc
+
+    return {"session_id": str(session_id), "status": session["status"], **progress}
 
 
 def _completed_output(session_id: UUID, user, filename: str):
