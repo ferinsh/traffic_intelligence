@@ -10,6 +10,9 @@ from transformers import (
 )
 from torch.nn.functional import interpolate
 
+import csv
+from collections import defaultdict
+
 
 # ==========================================
 # CONFIGURATION
@@ -27,6 +30,9 @@ LINE_POSITION = 0.65
 
 CONFIDENCE = 0.25
 IMAGE_SIZE = 1280
+
+FLOW_CSV_PATH = "data/output/traffic_flow.csv"
+EVENTS_CSV_PATH = "data/output/vehicle_events.csv"
 
 device = 0 if torch.cuda.is_available() else "cpu"
 
@@ -303,7 +309,7 @@ if not writer.isOpened():
 
 
 # ==========================================
-# VEHICLE COUNTING VARIABLES
+# VEHICLE COUNTING AND ANALYTICS
 # ==========================================
 
 vehicle_positions = {}
@@ -318,6 +324,16 @@ counts = {
     "truck": 0
 }
 
+# Number of vehicles crossing in each video minute.
+minute_counts = defaultdict(int)
+
+# Vehicle counts by type and minute.
+minute_class_counts = defaultdict(
+    lambda: defaultdict(int)
+)
+
+# Individual crossing records.
+vehicle_events = []
 
 # ==========================================
 # SIGNED DISTANCE FUNCTION
@@ -422,7 +438,6 @@ while True:
                 )
 
                 if crossed_line and track_id not in counted_ids:
-
                     counted_ids.add(track_id)
 
                     total_count += 1
@@ -430,9 +445,29 @@ while True:
                     if class_name in counts:
                         counts[class_name] += 1
 
+                    # Calculate video timestamp.
+                    video_time = frame_number / fps
+
+                    # Determine which minute this crossing belongs to.
+                    minute = int(video_time // 60)
+
+                    # Update traffic flow statistics.
+                    minute_counts[minute] += 1
+                    minute_class_counts[minute][class_name] += 1
+
+                    # Save individual vehicle event.
+                    vehicle_events.append({
+                        "track_id": track_id,
+                        "vehicle_type": class_name,
+                        "confidence": round(confidence, 3),
+                        "video_time_seconds": round(video_time, 2),
+                        "minute": minute + 1
+                    })
+
                     print(
-                        f"Vehicle {track_id} crossed. "
-                        f"Type: {class_name}. "
+                        f"Vehicle {track_id} crossed | "
+                        f"Type: {class_name} | "
+                        f"Time: {video_time:.2f}s | "
                         f"Total: {total_count}"
                     )
 
@@ -515,6 +550,83 @@ while True:
 
 cap.release()
 writer.release()
+
+# ==========================================
+# EXPORT TRAFFIC ANALYTICS
+# ==========================================
+
+print("\nExporting traffic analytics...")
+
+# Export individual vehicle events.
+with open(
+    EVENTS_CSV_PATH,
+    "w",
+    newline="",
+    encoding="utf-8"
+) as file:
+
+    fieldnames = [
+        "track_id",
+        "vehicle_type",
+        "confidence",
+        "video_time_seconds",
+        "minute"
+    ]
+
+    writer_csv = csv.DictWriter(
+        file,
+        fieldnames=fieldnames
+    )
+
+    writer_csv.writeheader()
+    writer_csv.writerows(vehicle_events)
+
+
+# Export per-minute traffic statistics.
+total_minutes = int(np.ceil(frame_number / fps / 60))
+
+with open(
+    FLOW_CSV_PATH,
+    "w",
+    newline="",
+    encoding="utf-8"
+) as file:
+
+    fieldnames = [
+        "minute",
+        "cars",
+        "motorcycles",
+        "buses",
+        "trucks",
+        "total_vehicles"
+    ]
+
+    writer_csv = csv.DictWriter(
+        file,
+        fieldnames=fieldnames
+    )
+
+    writer_csv.writeheader()
+
+    for minute in range(total_minutes):
+
+        class_counts = minute_class_counts[minute]
+
+        row = {
+            "minute": minute + 1,
+            "cars": class_counts["car"],
+            "motorcycles": class_counts["motorcycle"],
+            "buses": class_counts["bus"],
+            "trucks": class_counts["truck"],
+            "total_vehicles": minute_counts[minute]
+        }
+
+        writer_csv.writerow(row)
+
+
+print("Analytics exported successfully!")
+print(f"Traffic flow: {FLOW_CSV_PATH}")
+print(f"Vehicle events: {EVENTS_CSV_PATH}")
 
 cv2.destroyAllWindows()
 
