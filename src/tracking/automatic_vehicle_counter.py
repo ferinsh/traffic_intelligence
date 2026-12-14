@@ -34,6 +34,12 @@ IMAGE_SIZE = 1280
 FLOW_CSV_PATH = "data/output/traffic_flow.csv"
 EVENTS_CSV_PATH = "data/output/vehicle_events.csv"
 
+CONGESTION_CSV_PATH = "data/output/congestion_analysis.csv"
+
+# Initial thresholds — we'll calibrate these using actual footage.
+LOW_TRAFFIC_MAX = 5
+MODERATE_TRAFFIC_MAX = 15
+
 device = 0 if torch.cuda.is_available() else "cpu"
 
 print("Using:", torch.cuda.get_device_name(0) if device == 0 else "CPU")
@@ -317,6 +323,9 @@ counted_ids = set()
 
 total_count = 0
 
+congestion_records = []
+last_sampled_second = -1
+
 counts = {
     "car": 0,
     "motorcycle": 0,
@@ -353,6 +362,20 @@ def signed_distance(point, line_start, line_end):
         dx * (y - y1) - dy * (x - x1)
     ) / np.sqrt(dx ** 2 + dy ** 2)
 
+# ===========================================
+# CLASSIFY CONGESTION FUNCTION
+# ===========================================
+
+def classify_congestion(vehicle_count):
+
+    if vehicle_count <= LOW_TRAFFIC_MAX:
+        return "Low"
+
+    elif vehicle_count <= MODERATE_TRAFFIC_MAX:
+        return "Moderate"
+
+    else:
+        return "High"
 
 # ==========================================
 # PROCESS VIDEO
@@ -381,6 +404,41 @@ while True:
         imgsz=IMAGE_SIZE,
         verbose=False
     )
+
+    # ==========================================
+    # CONGESTION ANALYSIS
+    # ==========================================
+
+    current_second = int(frame_number / fps)
+
+    # Sample once per second.
+    if current_second != last_sampled_second:
+
+        result = results[0]
+
+        visible_vehicle_count = 0
+
+        if result.boxes is not None and result.boxes.id is not None:
+            visible_vehicle_count = len(result.boxes.id)
+
+        congestion_level = classify_congestion(
+            visible_vehicle_count
+        )
+
+        # SAVE THE SAMPLE
+        congestion_records.append({
+            "video_time_seconds": current_second,
+            "visible_vehicles": visible_vehicle_count,
+            "congestion_level": congestion_level
+        })
+
+        last_sampled_second = current_second
+
+        print(
+            f"Time: {current_second}s | "
+            f"Visible vehicles: {visible_vehicle_count} | "
+            f"Congestion: {congestion_level}"
+        )
 
     result = results[0]
 
@@ -622,6 +680,30 @@ with open(
         }
 
         writer_csv.writerow(row)
+
+# Export congestion analysis.
+with open(
+    CONGESTION_CSV_PATH,
+    "w",
+    newline="",
+    encoding="utf-8"
+) as file:
+
+    fieldnames = [
+        "video_time_seconds",
+        "visible_vehicles",
+        "congestion_level"
+    ]
+
+    writer_csv = csv.DictWriter(
+        file,
+        fieldnames=fieldnames
+    )
+
+    writer_csv.writeheader()
+    writer_csv.writerows(congestion_records)
+
+print(f"Congestion analysis: {CONGESTION_CSV_PATH}")
 
 
 print("Analytics exported successfully!")
