@@ -162,6 +162,12 @@ Supabase. One background worker runs video inference at a time. Uploaded files
 are limited to 2 GB and stored under `data/uploads/`; per-session outputs are
 stored under `data/output/jobs/`.
 
+The existing OpenCV counter output is encoded as `mp4v`. Before a completed
+video is served, the backend uses the FFmpeg executable from
+`imageio-ffmpeg` to convert it to browser-compatible H.264. The conversion is
+cached per session; this also converts outputs created before H.264 playback
+was added.
+
 Before submitting videos, run
 `backend/sql/001_processing_session_ownership.sql` in the Supabase SQL Editor.
 It adds session ownership for uploaded videos and an error message field. The
@@ -232,11 +238,10 @@ browser memory and is cleared when the page reloads or the user signs out.
 | Technology | Purpose |
 |---|---|
 | FastAPI | REST API development |
-| Python | Backend development |
-| SQLAlchemy | Database ORM |
-| JWT | Authentication tokens |
-| Password hashing | Secure password storage |
-| WebSockets | Real-time communication |
+| Python | Backend and processing-job orchestration |
+| Supabase Python client | Supabase Auth and PostgreSQL access |
+| Supabase Auth access tokens | Login and bearer-token authentication |
+| FFmpeg via `imageio-ffmpeg` | H.264 encoding for browser playback |
 
 ### Database
 
@@ -244,7 +249,7 @@ browser memory and is cleared when the page reloads or the user signs out.
 
 Used for persistent storage of:
 
-- User accounts.
+- User accounts through Supabase Auth.
 - Camera information.
 - Processing sessions.
 - Vehicle events.
@@ -256,22 +261,24 @@ Used for persistent storage of:
 |---|---|
 | React | Frontend application |
 | Vite | Development and build tooling |
-| Tailwind CSS | UI styling |
-| Recharts | Analytics visualisation |
+| CSS | Dashboard styling |
+| SVG | Dashboard charts |
 
 ### Infrastructure and Deployment
 
 | Technology | Purpose |
 |---|---|
-| Docker | Application containerisation |
-| OpenCV | Live camera stream processing |
-| Supabase | Managed PostgreSQL database |
+| OpenCV | Uploaded-video processing in the existing CV pipeline |
+| Supabase | Managed authentication and PostgreSQL database |
 
 ---
 
-## 4. Proposed System Architecture
+## 4. Target System Architecture
 
-The application will use a modular architecture separating the computer vision engine, backend API, database and frontend.
+The long-term architecture separates the computer vision engine, backend API,
+database and frontend. The current implementation supports uploaded-video
+jobs through one local background worker. Live camera processing, dedicated
+workers and WebSocket updates shown below are planned, not implemented.
 
 ```text
                   REACT FRONTEND
@@ -316,21 +323,22 @@ Dedicated processing workers will handle video analysis, allowing the backend to
 
 ---
 
-## 5. Database Design
+## 5. Supabase Data Model
 
-The initial database will use PostgreSQL through Supabase.
+The application uses Supabase Auth for users and Supabase PostgreSQL for
+cameras, processing sessions, vehicle events and traffic statistics. The
+backend also checks session and camera ownership before returning protected
+data.
 
 ### 5.1 Users
 
-Stores application user information.
+User identities and credentials are managed by Supabase Auth; the application
+does not maintain a separate password table.
 
 | Column | Description |
 |---|---|
-| id | Unique user identifier |
-| username | Username |
-| email | User email |
-| password_hash | Hashed password |
-| created_at | Account creation timestamp |
+| id | Supabase Auth user identifier |
+| email | User email managed by Supabase Auth |
 
 ### 5.2 Cameras
 
@@ -347,7 +355,8 @@ Stores registered camera information.
 
 ### 5.3 Processing Sessions
 
-Stores individual video or camera processing sessions.
+Stores uploaded-video processing sessions and their ownership. Sessions may be
+associated with a registered camera.
 
 | Column | Description |
 |---|---|
@@ -357,6 +366,9 @@ Stores individual video or camera processing sessions.
 | ended_at | Processing end time |
 | status | Processing status |
 | total_vehicles | Total vehicles counted |
+| source_type | Input source type |
+| owner_id | Supabase Auth user who owns the session |
+| error_message | Processing failure details, if any |
 
 ### 5.4 Vehicle Events
 
@@ -369,7 +381,8 @@ Stores individual vehicle crossing events.
 | tracking_id | Vehicle tracking ID |
 | vehicle_type | Vehicle category |
 | confidence | Detection confidence |
-| timestamp | Event timestamp |
+| video_time_seconds | Time of the event in the source video |
+| occurred_at | Event record timestamp |
 
 ### 5.5 Traffic Statistics
 
@@ -379,7 +392,8 @@ Stores traffic measurements over time.
 |---|---|
 | id | Unique statistics identifier |
 | session_id | Associated processing session |
-| timestamp | Measurement timestamp |
+| video_time_seconds | Time of the sample in the source video |
+| recorded_at | Database record timestamp |
 | visible_vehicles | Number of visible tracked vehicles |
 | cars | Number of cars |
 | motorcycles | Number of motorcycles |
@@ -387,120 +401,64 @@ Stores traffic measurements over time.
 | trucks | Number of trucks |
 | congestion_level | Estimated congestion category |
 
-The schema will be refined during database implementation.
+The processing-session ownership migration is documented in
+`backend/sql/001_processing_session_ownership.sql`.
 
----
+## 6. Implementation Status and Remaining Work
 
-## 6. Planned Features
+### Implemented
 
-The following capabilities are part of the development roadmap.
+- Supabase-backed login and protected API requests.
+- Camera create, read, update and delete operations.
+- Authenticated video uploads associated with an optional registered camera.
+- Processing-session status and failure reporting.
+- One background worker that runs the existing automatic counter without
+  loading its CV models into the FastAPI process.
+- Persistence of vehicle events and traffic statistics to Supabase.
+- Per-session analytics retrieval and processed-video/CSV downloads.
+- React dashboard for login, camera management, video uploads, session status,
+  charts, vehicle events, output downloads and processed-video playback.
 
-### 6.1 Database Integration
+### Partially implemented
 
-- Connect the application to Supabase PostgreSQL.
-- Create and manage database tables.
-- Store vehicle events and traffic statistics.
-- Associate processing sessions with cameras.
-- Retrieve historical traffic information.
+- **Authentication:** login and protected endpoints use Supabase Auth. Account
+  registration is not exposed in this application, and the dashboard keeps the
+  access token only in memory.
+- **Processing manager:** video jobs run sequentially in a local in-process
+  worker. There is no durable job queue or API to start and stop camera jobs.
+- **Multi-camera foundation:** users can register cameras and associate an
+  uploaded-video session with one. Camera feeds are not processed or monitored.
+- **Analytics:** the dashboard charts one completed session at a time. There
+  is no cross-session history or comparison view.
 
-### 6.2 Backend API
+### Not implemented yet
 
-**Technology: FastAPI**
-
-Develop REST API endpoints for:
-
-- User authentication.
-- Camera registration and management.
-- Video uploads.
-- Processing job management.
-- Traffic analytics retrieval.
-- Historical traffic information.
-
-### 6.3 Processing Manager
-
-Create an independent processing manager responsible for:
-
-- Starting and stopping processing jobs.
-- Managing video-processing sessions.
-- Assigning cameras to processing workers.
-- Handling processing failures.
-- Saving analytics to PostgreSQL.
-
-### 6.4 Web Dashboard
-
-**Technology: React, Vite, Tailwind CSS and Recharts**
-
-The dashboard will provide:
-
-- Processed traffic video.
-- Vehicle counts.
-- Vehicle category distribution.
-- Traffic flow charts.
-- Congestion levels over time.
-- Historical traffic statistics.
-- Camera status and management.
-- Multiple-camera monitoring.
-
-### 6.5 User Authentication
-
-Implement secure user authentication.
-
-Planned capabilities:
-
-- User registration.
-- User login.
-- Password hashing.
-- JWT-based authentication.
-- Protected API endpoints.
-- Protected dashboard routes.
-- User session management.
-
-### 6.6 Live Camera Processing
-
-Extend the existing computer vision pipeline to process live video streams.
-
-Planned capabilities:
-
-- Webcam support.
-- CCTV and RTSP stream support.
-- Live vehicle detection.
-- Live vehicle tracking.
-- Continuous traffic counting.
-- Live congestion analysis.
-- Real-time dashboard updates.
-
-### 6.7 Multi-Camera Support
-
-Allow the platform to manage and process multiple cameras.
-
-Planned capabilities:
-
-- Register multiple cameras.
-- Configure individual camera sources.
-- Start and stop camera processing independently.
-- Monitor camera connection status.
-- Store camera-specific traffic statistics.
-- Compare traffic conditions between cameras.
-- Display multiple camera feeds.
+- Live webcam, CCTV or RTSP stream processing.
+- Live dashboard updates or WebSocket communication.
+- Independent start/stop controls and health monitoring for cameras.
+- Simultaneous multi-camera feeds and camera-to-camera comparisons.
+- Cross-session historical traffic reports.
+- Durable/scalable processing workers and deployment/containerisation.
+- Traffic speed estimation, which remains outside the project scope.
 
 ---
 
 ## 7. Development Roadmap
 
-Development will follow these phases:
+Current development status:
 
 | Phase | Description | Status |
 |---|---|---|
 | 1 | Computer vision pipeline | Completed |
 | 2 | Vehicle counting and traffic analytics | Completed |
-| 3 | Supabase PostgreSQL integration | Planned |
-| 4 | FastAPI backend | Planned |
-| 5 | Processing manager | Planned |
-| 6 | React web dashboard | Planned |
-| 7 | User authentication | Planned |
+| 3 | Supabase PostgreSQL integration | Implemented for current workflows |
+| 4 | FastAPI backend | Initial endpoints implemented |
+| 5 | Processing manager | Partial: sequential local video worker |
+| 6 | React web dashboard | Initial dashboard implemented |
+| 7 | User authentication | Partial: Supabase login and protected API |
 | 8 | Live camera processing | Planned |
-| 9 | Multi-camera support | Planned |
-| 10 | Integration, testing and deployment | Planned |
+| 9 | Multi-camera support | Partial: camera CRUD and video association |
+| 10 | Integration, testing and deployment | In progress |
 
 ---
 
