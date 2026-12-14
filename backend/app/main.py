@@ -1,5 +1,6 @@
 from fastapi import FastAPI
-from app.routers import cameras
+
+from app.routers import cameras, auth
 
 app = FastAPI(
     title="Traffic Intelligence API",
@@ -15,4 +16,5 @@ def home():
     }
 
 
+app.include_router(auth.router)
 app.include_router(cameras.router)
