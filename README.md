@@ -175,7 +175,10 @@ session uses the same single worker as uploaded videos; the annotated video and
 analytics are finalized and saved when the stream is stopped. While it runs,
 the dashboard polls authenticated endpoints for counts, recent crossing events,
 a rolling five-minute congestion chart and an annotated-frame preview refreshed
-at up to approximately four frames per second.
+at up to approximately four frames per second. The preview endpoint reads each
+JPEG into memory before responding, avoiding Windows file-lock conflicts while
+the processing worker replaces the latest frame. A temporarily locked preview
+frame is skipped without interrupting video analysis.
 
 Before submitting videos, run
 `backend/sql/001_processing_session_ownership.sql` in the Supabase SQL Editor.
@@ -451,7 +454,8 @@ current schema unchanged.
   shown in the dashboard. The annotated preview refreshes at up to about four
   frames per second; the full video and analytics are finalized after stopping.
 - **Analytics:** the dashboard charts one completed session at a time. There
-  is no cross-session history or comparison view.
+  is no cross-session history or comparison view. Cross-session history and
+  comparisons are the next planned dashboard milestone.
 
 ### Not implemented yet
 
@@ -479,7 +483,8 @@ Current development status:
 | 7 | User authentication | Partial: Supabase login and protected API |
 | 8 | Live camera processing | Partial: start/stop, live analytics and snapshot preview |
 | 9 | Multi-camera support | Partial: camera CRUD, one live stream at a time |
-| 10 | Integration, testing and deployment | In progress |
+| 10 | Cross-session history and comparison | Planned |
+| 11 | Integration, testing and deployment | In progress |
 
 ---
 
