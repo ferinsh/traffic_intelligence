@@ -46,3 +46,7 @@ data/uploads/
 *.avi
 *.mov
 *.mkv
+
+# --- React dashboard ---
+frontend/node_modules/
+frontend/dist/

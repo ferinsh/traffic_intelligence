@@ -8,6 +8,8 @@ import sys
 from threading import Lock
 from uuid import UUID
 
+import imageio_ffmpeg
+
 from app.supabase_client import supabase
 
 
@@ -18,6 +20,55 @@ OUTPUT_DIR = PROJECT_ROOT / "data" / "output" / "jobs"
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
 ALLOWED_VIDEO_SUFFIXES = {".mp4", ".avi", ".mov", ".mkv"}
 DB_INSERT_BATCH_SIZE = 500
+VIDEO_ENCODING_LOCK = Lock()
+
+
+def _make_browser_compatible_video(video_path: Path):
+    """Re-encode OpenCV's mp4v output as H.264 for browser playback."""
+    marker_path = video_path.with_suffix(".h264-ready")
+    compatible_path = video_path.with_name(
+        f"{video_path.stem}.browser.tmp{video_path.suffix}"
+    )
+    with VIDEO_ENCODING_LOCK:
+        if marker_path.is_file():
+            return video_path
+
+        command = [
+            imageio_ffmpeg.get_ffmpeg_exe(),
+            "-nostdin",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(video_path),
+            "-map",
+            "0:v:0",
+            "-an",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(compatible_path),
+        ]
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            if result.returncode != 0 or not compatible_path.is_file():
+                details = (result.stderr or "FFmpeg did not create an output file.").strip()
+                raise RuntimeError(
+                    f"Could not encode browser-compatible video: {details[-2000:]}"
+                )
+            compatible_path.replace(video_path)
+            marker_path.touch()
+        finally:
+            compatible_path.unlink(missing_ok=True)
+    return video_path
 
 
 def create_processing_session(owner_id: str, camera_id: UUID | None = None):
@@ -250,6 +301,7 @@ class VideoProcessingManager:
             processed_video = output_dir / "automatic_counted_traffic.mp4"
             if not processed_video.is_file():
                 raise RuntimeError("The counter finished without creating its output video")
+            _make_browser_compatible_video(processed_video)
 
             event_count, _ = _persist_vehicle_events(
                 session_id,

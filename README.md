@@ -192,6 +192,25 @@ uploaded video belongs to one of the user's registered cameras. Video files
 remain on the backend machine in this local-development stage; live camera
 processing and Supabase Storage are later steps.
 
+### 2.10 React Dashboard
+
+The dashboard is in `frontend/` and uses the authenticated FastAPI endpoints
+for login, camera management, video submission, status polling, analytics and
+output downloads. The Vite development server proxies `/api` to the backend on
+`127.0.0.1:8000`.
+
+From the project root, install the frontend packages and start the dashboard:
+
+```powershell
+npm.cmd --prefix frontend install
+npm.cmd --prefix frontend run dev
+```
+
+Open the local address printed by Vite (normally `http://127.0.0.1:5173`).
+For a deployed frontend, set `VITE_API_BASE_URL` to the backend URL and
+configure FastAPI CORS for that frontend origin. The access token remains in
+browser memory and is cleared when the page reloads or the user signs out.
+
 ---
 
 ## 3. Technology Stack

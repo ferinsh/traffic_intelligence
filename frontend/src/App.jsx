@@ -1,0 +1,480 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || "/api").replace(/\/$/, "");
+const VIDEO_LIMIT = 2 * 1024 * 1024 * 1024;
+const SUPPORTED_VIDEO_TYPES = ".mp4,.avi,.mov,.mkv";
+
+async function request(path, { token, ...options } = {}) {
+  const headers = new Headers(options.headers || {});
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  if (options.body && typeof options.body === "string") {
+    headers.set("Content-Type", "application/json");
+  }
+
+  const response = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  if (!response.ok) {
+    let message = `Request failed (${response.status})`;
+    try {
+      const body = await response.json();
+      message = body.detail || body.message || message;
+    } catch {
+      // Keep the HTTP status message when the response isn't JSON.
+    }
+    throw new Error(message);
+  }
+  if (response.status === 204) return null;
+  return response;
+}
+
+async function requestJson(path, options) {
+  return (await request(path, options)).json();
+}
+
+function Icon({ name, size = 19 }) {
+  const shared = {
+    width: size,
+    height: size,
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 1.7,
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+    "aria-hidden": true,
+  };
+  const paths = {
+    grid: <><rect x="3" y="3" width="7" height="7" rx="1.5" /><rect x="14" y="3" width="7" height="7" rx="1.5" /><rect x="3" y="14" width="7" height="7" rx="1.5" /><rect x="14" y="14" width="7" height="7" rx="1.5" /></>,
+    camera: <><rect x="3" y="6" width="13" height="12" rx="2" /><path d="m16 10 5-3v10l-5-3" /><circle cx="9.5" cy="12" r="2.5" /></>,
+    upload: <><path d="M12 16V4m0 0L7 9m5-5 5 5" /><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3" /></>,
+    play: <><path d="m8 5 11 7-11 7z" /></>,
+    chart: <><path d="M4 19V5m0 14h17" /><path d="m7 15 4-4 3 2 5-6" /><path d="M16 7h3v3" /></>,
+    clock: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>,
+    plus: <><path d="M12 5v14M5 12h14" /></>,
+    logout: <><path d="M10 17l5-5-5-5" /><path d="M15 12H3" /><path d="M12 3h6a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-6" /></>,
+    close: <><path d="m18 6-12 12M6 6l12 12" /></>,
+    download: <><path d="M12 3v12m0 0 4-4m-4 4-4-4" /><path d="M4 17v3h16v-3" /></>,
+    check: <><path d="m5 12 4 4L19 6" /></>,
+    arrow: <><path d="M5 12h14m-6-6 6 6-6 6" /></>,
+    trash: <><path d="M4 7h16M10 11v6m4-6v6M5 7l1 14h12l1-14M9 7V4h6v3" /></>,
+    edit: <><path d="m4 16.5-.8 4.3 4.3-.8L19 8.5 15.5 5z" /><path d="m13.5 7 3.5 3.5" /></>,
+    file: <><path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10z" /><path d="M13 3v7h7" /></>,
+    car: <><path d="m5 11 1.5-4h11L19 11l2 2v5h-2v-2H5v2H3v-5z" /><path d="M6.5 11h11M6 14h.01M18 14h.01" /></>,
+  };
+  return <svg {...shared}>{paths[name] || paths.grid}</svg>;
+}
+
+function Brand({ compact = false }) {
+  return (
+    <div className={`brand ${compact ? "brand-compact" : ""}`}>
+      <span className="brand-mark"><span /><span /><span /></span>
+      {!compact && <span className="brand-name">traffic<span>intel</span></span>}
+    </div>
+  );
+}
+
+function Login({ onLogin }) {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function submit(event) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      const data = await requestJson("/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ email, password }),
+      });
+      onLogin(data);
+    } catch (err) {
+      setError(err.message || "Unable to sign in");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <main className="login-shell">
+      <section className="login-story">
+        <Brand />
+        <div className="story-copy">
+          <div className="eyebrow light"><span className="eyebrow-dot" /> TRAFFIC OPERATIONS, MADE CLEAR</div>
+          <h1>See the flow.<br /><em>Understand the road.</em></h1>
+          <p>Turn traffic footage into a clear picture of vehicle flow, road activity, and congestion.</p>
+        </div>
+        <div className="story-foot"><span>YOLO26m</span><i /><span>ByteTrack</span><i /><span>SegFormer B2</span></div>
+        <div className="story-orbit orbit-one" /><div className="story-orbit orbit-two" />
+      </section>
+      <section className="login-panel">
+        <form className="login-card" onSubmit={submit}>
+          <Brand compact />
+          <div className="eyebrow">YOUR WORKSPACE</div>
+          <h2>Welcome back</h2>
+          <p className="muted">Sign in with your Traffic Intelligence account.</p>
+          <label className="field-label" htmlFor="email">Email address</label>
+          <input id="email" autoComplete="username" type="email" required value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" />
+          <label className="field-label" htmlFor="password">Password</label>
+          <input id="password" autoComplete="current-password" type="password" required value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Enter your password" />
+          {error && <div className="inline-error">{error}</div>}
+          <button className="button button-primary login-button" disabled={busy} type="submit">{busy ? "Signing in…" : "Sign in"}<Icon name="arrow" size={17} /></button>
+          <div className="login-note"><span className="secure-dot" /> Secure sign-in powered by Supabase Auth</div>
+        </form>
+      </section>
+    </main>
+  );
+}
+
+function StatCard({ icon, label, value, note, tone = "mint" }) {
+  return (
+    <article className="stat-card">
+      <div className={`stat-icon ${tone}`}><Icon name={icon} /></div>
+      <div className="stat-label">{label}</div>
+      <div className="stat-value">{value}</div>
+      <div className="stat-note">{note}</div>
+    </article>
+  );
+}
+
+function LineChart({ values, color, fill, suffix = "", emptyText = "No samples yet" }) {
+  if (!values.length) return <div className="chart-empty">{emptyText}</div>;
+  const max = Math.max(1, ...values.map((item) => item.value));
+  const points = values.map((item, index) => {
+    const x = values.length === 1 ? 50 : 5 + (index / (values.length - 1)) * 90;
+    const y = 82 - (item.value / max) * 66;
+    return { ...item, x, y };
+  });
+  const line = points.map((item) => `${item.x},${item.y}`).join(" ");
+  const area = `5,84 ${line} 95,84`;
+  const formatTime = (seconds) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
+  return (
+    <div className="chart-wrap">
+      <div className="chart-topline"><span>Vehicles</span><span>Video time</span></div>
+      <svg className="line-chart" viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label={`Traffic chart with ${values.length} samples`}>
+        {[18, 40, 62, 84].map((y) => <line key={y} x1="4" x2="96" y1={y} y2={y} className="chart-gridline" />)}
+        <polygon points={area} fill={fill} />
+        <polyline points={line} fill="none" stroke={color} strokeWidth="1.6" vectorEffect="non-scaling-stroke" />
+        {points.map((point, index) => <circle key={`${point.time}-${index}`} cx={point.x} cy={point.y} r="1.4" fill={color} vectorEffect="non-scaling-stroke"><title>{formatTime(point.time)} · {point.value}{suffix}</title></circle>)}
+      </svg>
+      <div className="chart-axis"><span>{formatTime(values[0].time)}</span><span>{formatTime(values[values.length - 1].time)}</span></div>
+    </div>
+  );
+}
+
+function StatusPill({ status }) {
+  return <span className={`status-pill status-${String(status || "offline").toLowerCase()}`}><i />{status || "offline"}</span>;
+}
+
+function CameraForm({ camera, onClose, onSave, busy }) {
+  const [name, setName] = useState(camera?.name || "");
+  const [location, setLocation] = useState(camera?.location || "");
+  const [sourceUrl, setSourceUrl] = useState("");
+  return (
+    <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
+      <form className="modal-card" onSubmit={(event) => { event.preventDefault(); onSave({ name, location: location || null, ...(!camera && sourceUrl ? { source_url: sourceUrl } : {}) }); }}>
+        <div className="modal-heading"><div><div className="eyebrow">CAMERA SETUP</div><h2>{camera ? "Edit camera" : "Add a camera"}</h2></div><button className="icon-button" type="button" onClick={onClose} aria-label="Close"><Icon name="close" /></button></div>
+        <label className="field-label" htmlFor="camera-name">Camera name</label>
+        <input id="camera-name" required maxLength={100} value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. North Gate" />
+        <label className="field-label" htmlFor="camera-location">Location</label>
+        <input id="camera-location" maxLength={255} value={location} onChange={(e) => setLocation(e.target.value)} placeholder="Street, junction, or area" />
+        {!camera && <><label className="field-label" htmlFor="camera-source">Source URL <span className="optional">optional</span></label><input id="camera-source" value={sourceUrl} onChange={(e) => setSourceUrl(e.target.value)} placeholder="RTSP URL or local source" /><p className="helper-copy">Registering a source does not start live processing.</p></>}
+        <div className="modal-actions"><button className="button button-quiet" type="button" onClick={onClose}>Cancel</button><button className="button button-primary" disabled={busy}>{busy ? "Saving…" : camera ? "Save changes" : "Add camera"}</button></div>
+      </form>
+    </div>
+  );
+}
+
+function App() {
+  const [auth, setAuth] = useState(null);
+  const [view, setView] = useState("overview");
+  const [cameras, setCameras] = useState([]);
+  const [session, setSession] = useState(null);
+  const [analytics, setAnalytics] = useState({ vehicle_events: [], traffic_statistics: [] });
+  const [videoObjectUrl, setVideoObjectUrl] = useState("");
+  const [selectedCameraId, setSelectedCameraId] = useState("");
+  const [file, setFile] = useState(null);
+  const [dragOver, setDragOver] = useState(false);
+  const [isUploading, setIsUploading] = useState(false);
+  const [isLoadingAnalytics, setIsLoadingAnalytics] = useState(false);
+  const [isLoadingVideo, setIsLoadingVideo] = useState(false);
+  const [cameraModal, setCameraModal] = useState(null);
+  const [cameraBusy, setCameraBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [toast, setToast] = useState("");
+  const fileInputRef = useRef(null);
+  const authToken = auth?.access_token;
+
+  const loadCameras = useCallback(async () => {
+    const data = await requestJson("/cameras/", { token: authToken });
+    setCameras(data.cameras || []);
+    setSelectedCameraId((current) => current || data.cameras?.[0]?.id || "");
+  }, [authToken]);
+
+  const loadAnalytics = useCallback(async (sessionId) => {
+    setIsLoadingAnalytics(true);
+    try {
+      const result = { vehicle_events: [], traffic_statistics: [] };
+      const limit = 1000;
+      for (let offset = 0; ; offset += limit) {
+        const page = await requestJson(`/processing/sessions/${sessionId}/analytics?limit=${limit}&offset=${offset}`, { token: authToken });
+        result.vehicle_events.push(...(page.vehicle_events || []));
+        result.traffic_statistics.push(...(page.traffic_statistics || []));
+        if ((page.vehicle_events || []).length < limit && (page.traffic_statistics || []).length < limit) break;
+      }
+      setAnalytics(result);
+      return result;
+    } finally {
+      setIsLoadingAnalytics(false);
+    }
+  }, [authToken]);
+
+  const loadProcessedVideo = useCallback(async (sessionId) => {
+    setIsLoadingVideo(true);
+    try {
+      const response = await request(`/processing/sessions/${sessionId}/video`, { token: authToken });
+      const url = URL.createObjectURL(await response.blob());
+      setVideoObjectUrl((current) => {
+        if (current) URL.revokeObjectURL(current);
+        return url;
+      });
+    } finally {
+      setIsLoadingVideo(false);
+    }
+  }, [authToken]);
+
+  useEffect(() => {
+    if (!authToken) return;
+    loadCameras().catch((err) => setError(err.message));
+  }, [authToken, loadCameras]);
+
+  useEffect(() => () => {
+    if (videoObjectUrl) URL.revokeObjectURL(videoObjectUrl);
+  }, [videoObjectUrl]);
+
+  useEffect(() => {
+    if (!authToken || !session?.session_id || ["completed", "failed"].includes(session.status)) return undefined;
+    let cancelled = false;
+    async function poll() {
+      try {
+        const updated = await requestJson(`/processing/jobs/${session.session_id}`, { token: authToken });
+        if (cancelled) return;
+        setSession(updated);
+        if (updated.status === "completed") {
+          await loadAnalytics(updated.session_id);
+        } else if (updated.status === "failed") {
+          setError(updated.error || "Video processing failed");
+        }
+      } catch (err) {
+        if (!cancelled) setError(err.message);
+      }
+    }
+    const timer = window.setInterval(poll, 2500);
+    poll();
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [authToken, session?.session_id, session?.status, loadAnalytics, loadProcessedVideo]);
+
+  useEffect(() => {
+    if (!toast) return undefined;
+    const timeout = window.setTimeout(() => setToast(""), 3000);
+    return () => window.clearTimeout(timeout);
+  }, [toast]);
+
+  const eventCounts = useMemo(() => {
+    const result = { car: 0, motorcycle: 0, bus: 0, truck: 0 };
+    for (const event of analytics.vehicle_events) if (event.vehicle_type in result) result[event.vehicle_type] += 1;
+    return result;
+  }, [analytics.vehicle_events]);
+  const flowRows = useMemo(() => analytics.traffic_statistics.filter((row) => row.congestion_level == null).sort((a, b) => a.video_time_seconds - b.video_time_seconds), [analytics.traffic_statistics]);
+  const congestionRows = useMemo(() => analytics.traffic_statistics.filter((row) => row.congestion_level != null).sort((a, b) => a.video_time_seconds - b.video_time_seconds), [analytics.traffic_statistics]);
+  const flowChartValues = flowRows.map((row) => ({ time: row.video_time_seconds, value: row.cars + row.motorcycles + row.buses + row.trucks }));
+  const congestionChartValues = congestionRows.map((row) => ({ time: row.video_time_seconds, value: row.visible_vehicles }));
+  const highSamples = congestionRows.filter((row) => row.congestion_level === "High").length;
+  async function handleLogin(credentials) {
+    setAuth(credentials);
+    setError("");
+  }
+
+  function handleLogout() {
+    setAuth(null);
+    setCameras([]);
+    setSession(null);
+    setAnalytics({ vehicle_events: [], traffic_statistics: [] });
+    setSelectedCameraId("");
+    if (videoObjectUrl) URL.revokeObjectURL(videoObjectUrl);
+    setVideoObjectUrl("");
+  }
+
+  async function submitVideo(event) {
+    event.preventDefault();
+    if (!file) return;
+    if (file.size > VIDEO_LIMIT) {
+      setError("This video is larger than the 2 GB upload limit.");
+      return;
+    }
+    setIsUploading(true);
+    setError("");
+    setAnalytics({ vehicle_events: [], traffic_statistics: [] });
+    if (videoObjectUrl) URL.revokeObjectURL(videoObjectUrl);
+    setVideoObjectUrl("");
+    try {
+      const params = new URLSearchParams({ filename: file.name });
+      if (selectedCameraId) params.set("camera_id", selectedCameraId);
+      const response = await request(`/processing/jobs?${params}`, {
+        method: "POST",
+        token: authToken,
+        headers: { "Content-Type": "application/octet-stream" },
+        body: file,
+      });
+      const created = await response.json();
+      setSession(created);
+      setView("overview");
+      setFile(null);
+      setToast("Video uploaded. Analysis has started.");
+    } catch (err) {
+      setError(err.message || "Video upload failed");
+    } finally {
+      setIsUploading(false);
+    }
+  }
+
+  function acceptFile(candidate) {
+    if (!candidate) return;
+    const ext = candidate.name.split(".").pop()?.toLowerCase();
+    if (!["mp4", "avi", "mov", "mkv"].includes(ext)) {
+      setError("Choose an MP4, AVI, MOV, or MKV video.");
+      return;
+    }
+    setError("");
+    setFile(candidate);
+  }
+
+  async function saveCamera(values) {
+    setCameraBusy(true);
+    setError("");
+    try {
+      if (cameraModal?.id) {
+        await requestJson(`/cameras/${cameraModal.id}`, { method: "PUT", token: authToken, body: JSON.stringify(values) });
+        setToast("Camera details updated.");
+      } else {
+        await requestJson("/cameras/", { method: "POST", token: authToken, body: JSON.stringify(values) });
+        setToast("Camera added.");
+      }
+      setCameraModal(null);
+      await loadCameras();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setCameraBusy(false);
+    }
+  }
+
+  async function removeCamera(camera) {
+    if (!window.confirm(`Remove “${camera.name}”?`)) return;
+    try {
+      await requestJson(`/cameras/${camera.id}`, { method: "DELETE", token: authToken });
+      if (selectedCameraId === camera.id) setSelectedCameraId("");
+      await loadCameras();
+      setToast("Camera removed.");
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function downloadOutput(path, filename) {
+    try {
+      const response = await request(path, { token: authToken });
+      const url = URL.createObjectURL(await response.blob());
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = filename;
+      anchor.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  if (!auth) return <Login onLogin={handleLogin} />;
+
+  const processing = session && ["queued", "pending", "processing"].includes(session.status);
+  const completed = session?.status === "completed";
+  const recentEvents = analytics.vehicle_events.slice(-8).reverse();
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <Brand />
+        <div className="workspace-label">WORKSPACE</div>
+        <nav className="side-nav" aria-label="Main navigation">
+          <button className={`nav-item ${view === "overview" ? "active" : ""}`} onClick={() => setView("overview")}><Icon name="grid" /><span>Overview</span></button>
+          <button className={`nav-item ${view === "cameras" ? "active" : ""}`} onClick={() => setView("cameras")}><Icon name="camera" /><span>Cameras</span><span className="nav-count">{cameras.length}</span></button>
+        </nav>
+        <div className="sidebar-bottom">
+          <div className="engine-card"><div className="engine-orb"><span /><span /><span /></div><div><b>Analysis engine</b><small><i className="online-dot" /> Ready for video</small></div></div>
+          <div className="user-card"><div className="avatar">{(auth.user?.email || "U").slice(0, 1).toUpperCase()}</div><div className="user-meta"><b>{auth.user?.email || "Account"}</b><small>Authenticated</small></div><button className="icon-button sidebar-logout" title="Sign out" onClick={handleLogout}><Icon name="logout" size={17} /></button></div>
+        </div>
+      </aside>
+
+      <main className="main-area">
+        <header className="topbar"><div className="breadcrumb"><span>Traffic Intelligence</span><span className="crumb-sep">/</span><b>{view === "overview" ? "Overview" : "Cameras"}</b></div><div className="topbar-right"><span className="local-indicator"><i /> LOCAL INSTANCE</span><button className="mobile-logout icon-button" onClick={handleLogout} title="Sign out"><Icon name="logout" /></button></div></header>
+
+        <div className="page-content">
+          {error && <div className="alert alert-error"><span>{error}</span><button className="icon-button" onClick={() => setError("")} aria-label="Dismiss"><Icon name="close" size={16} /></button></div>}
+          {view === "overview" ? (
+            <>
+              <section className="page-heading"><div><div className="eyebrow"><span className="eyebrow-dot" /> LIVE WORKSPACE</div><h1>Traffic overview</h1><p>Upload a road video to turn movement into measurable traffic insights.</p></div><button className="button button-primary" onClick={() => fileInputRef.current?.click()}><Icon name="plus" size={17} /> New analysis</button></section>
+
+              <form className={`upload-strip ${dragOver ? "drag-over" : ""}`} onSubmit={submitVideo} onDragOver={(e) => { e.preventDefault(); setDragOver(true); }} onDragLeave={() => setDragOver(false)} onDrop={(e) => { e.preventDefault(); setDragOver(false); acceptFile(e.dataTransfer.files?.[0]); }}>
+                <input ref={fileInputRef} className="visually-hidden" type="file" accept={SUPPORTED_VIDEO_TYPES} onChange={(e) => acceptFile(e.target.files?.[0])} />
+                <button className="upload-drop" type="button" onClick={() => fileInputRef.current?.click()}><span className="upload-icon"><Icon name="upload" size={21} /></span><span className="upload-copy"><b>{file ? file.name : "Drop a traffic video here"}</b><small>{file ? `${(file.size / (1024 * 1024)).toFixed(1)} MB · ready to analyze` : "or browse to choose a file · MP4, MOV, AVI, MKV · up to 2 GB"}</small></span><span className="browse-link">{file ? "Change file" : "Browse files"}</span></button>
+                <div className="upload-divider" />
+                <label className="camera-select-label" htmlFor="source-camera">Associate camera <span>optional</span></label>
+                <select id="source-camera" value={selectedCameraId} onChange={(e) => setSelectedCameraId(e.target.value)}><option value="">Uploaded video</option>{cameras.map((camera) => <option key={camera.id} value={camera.id}>{camera.name}</option>)}</select>
+                <button className="button button-primary analyze-button" disabled={!file || isUploading || processing}>{isUploading ? "Uploading…" : processing ? "Processing…" : <><Icon name="play" size={16} /> Analyze video</>}</button>
+              </form>
+
+              {processing && <section className="processing-banner"><div className="processing-spinner" /><div><b>Analyzing {session.input_filename || "your video"}</b><p>The video is queued for the CV worker. This page updates automatically.</p></div><span className={`job-status ${session.status}`}>{session.status}</span></section>}
+
+              {session?.status === "failed" && <section className="processing-banner failed-banner"><div className="failed-icon">!</div><div><b>Analysis could not be completed</b><p>{session.error || "Review the processing log and try another video."}</p></div><span className="job-status failed">failed</span></section>}
+
+              <section className="stats-grid">
+                <StatCard icon="car" label="Vehicles counted" value={completed ? session.total_vehicles : "—"} note={completed ? "Unique line crossings" : "Run an analysis to see counts"} tone="mint" />
+                <StatCard icon="chart" label="Cars" value={completed ? eventCounts.car : "—"} note="Vehicle events" tone="blue" />
+                <StatCard icon="camera" label="Other vehicles" value={completed ? eventCounts.bus + eventCounts.truck + eventCounts.motorcycle : "—"} note={completed ? `${eventCounts.bus} buses · ${eventCounts.truck} trucks · ${eventCounts.motorcycle} motorcycles` : "Buses, trucks, motorcycles"} tone="sand" />
+                <StatCard icon="clock" label="High congestion samples" value={completed ? highSamples : "—"} note={completed ? `Across ${congestionRows.length} one-second samples` : "Density-based classification"} tone="rose" />
+              </section>
+
+              <section className="analysis-grid">
+                <article className="panel chart-panel"><div className="panel-heading"><div><div className="eyebrow">TRAFFIC FLOW</div><h2>Vehicles per minute</h2></div><span className="panel-unit">video time</span></div>{completed && !isLoadingAnalytics ? <LineChart values={flowChartValues} color="#378b72" fill="rgba(55,139,114,.13)" emptyText="No flow samples were recorded." /> : <div className="chart-placeholder"><span className="placeholder-chart"><i /><i /><i /><i /><i /><i /></span><p>{isLoadingAnalytics ? "Loading traffic flow…" : "Flow analytics appear after your first video."}</p></div>}{completed && flowRows.length > 0 && <div className="flow-summary"><span><i className="legend-dot flow-dot" /> Per-minute totals</span><b>{flowRows.reduce((sum, row) => sum + row.cars + row.motorcycles + row.buses + row.trucks, 0)} <small>vehicles</small></b></div>}</article>
+                <article className="panel chart-panel"><div className="panel-heading"><div><div className="eyebrow">ROAD DENSITY</div><h2>Visible vehicles</h2></div><span className="panel-unit">vehicles / second</span></div>{completed && !isLoadingAnalytics ? <LineChart values={congestionChartValues} color="#c78149" fill="rgba(199,129,73,.14)" emptyText="No congestion samples were recorded." /> : <div className="chart-placeholder"><span className="placeholder-chart warm"><i /><i /><i /><i /><i /><i /></span><p>{isLoadingAnalytics ? "Loading congestion samples…" : "Density samples appear after analysis."}</p></div>}{completed && congestionRows.length > 0 && <div className="congestion-legend"><span><i className="legend-dot low-dot" /> Low</span><span><i className="legend-dot moderate-dot" /> Moderate</span><span><i className="legend-dot high-dot" /> High</span><b>{congestionRows.length} samples</b></div>}</article>
+              </section>
+
+              <section className="lower-grid">
+                <article className="panel video-panel"><div className="panel-heading"><div><div className="eyebrow">PROCESSED FOOTAGE</div><h2>{completed ? session.input_filename || "Video analysis" : "Video preview"}</h2></div>{completed && <span className="complete-badge"><Icon name="check" size={14} /> Complete</span>}</div>{videoObjectUrl ? <video className="processed-video" controls preload="metadata" src={videoObjectUrl} /> : <div className="video-empty"><div className="video-frame"><span className="frame-corner top-left" /><span className="frame-corner top-right" /><span className="frame-corner bottom-left" /><span className="frame-corner bottom-right" /><div className="road-lines"><i /><i /><i /></div><div className="vehicle-box box-one" /><div className="vehicle-box box-two" /><div className="video-center-icon"><Icon name="play" size={20} /></div><span className="video-time">00:00 / —</span></div><p>{completed ? (isLoadingVideo ? "Loading protected video…" : "Load the processed video when you're ready to review it.") : "Your annotated video will appear here after processing."}</p>{completed && !isLoadingVideo && <button className="video-load-button" onClick={() => loadProcessedVideo(session.session_id).catch((err) => setError(err.message))}><Icon name="play" size={15} /> Load processed video</button>}</div>}{completed && <div className="download-row"><button onClick={() => downloadOutput(`/processing/jobs/${session.session_id}/traffic-flow`, "traffic_flow.csv")}><Icon name="download" size={16} /> Traffic flow CSV</button><button onClick={() => downloadOutput(`/processing/jobs/${session.session_id}/vehicle-events`, "vehicle_events.csv")}><Icon name="download" size={16} /> Vehicle events CSV</button><button onClick={() => downloadOutput(`/processing/jobs/${session.session_id}/congestion`, "congestion_analysis.csv")}><Icon name="download" size={16} /> Congestion CSV</button></div>}</article>
+                <article className="panel events-panel"><div className="panel-heading"><div><div className="eyebrow">CROSSING LOG</div><h2>Recent vehicle events</h2></div><span className="event-count">{completed ? analytics.vehicle_events.length : 0}</span></div>{recentEvents.length ? <div className="event-list">{recentEvents.map((event) => <div className="event-row" key={event.id}><span className={`vehicle-avatar ${event.vehicle_type}`}><Icon name="car" size={16} /></span><span className="event-name"><b>{capitalize(event.vehicle_type)}</b><small>Tracking ID {event.tracking_id}</small></span><span className="event-time">{formatVideoTime(event.video_time_seconds)}</span><span className="confidence">{Math.round(event.confidence * 100)}%</span></div>)}</div> : <div className="events-empty"><div className="empty-icon"><Icon name="file" /></div><b>No vehicle events yet</b><p>Crossing events from your latest analysis will show here.</p></div>}<div className="panel-foot"><span>Detection and tracking by YOLO26m + ByteTrack</span><span className="green-dot" /></div></article>
+              </section>
+
+              {session && <div className="session-caption"><Icon name="clock" size={14} /> Session {session.session_id} <span>·</span> {session.source_type === "video" ? "Uploaded video" : session.source_type}</div>}
+            </>
+          ) : (
+            <>
+              <section className="page-heading"><div><div className="eyebrow"><span className="eyebrow-dot" /> CAMERA DIRECTORY</div><h1>Your cameras</h1><p>Manage camera records and associate uploaded footage with a location.</p></div><button className="button button-primary" onClick={() => setCameraModal({})}><Icon name="plus" size={17} /> Add camera</button></section>
+              <section className="camera-summary"><div className="camera-summary-icon"><Icon name="camera" size={22} /></div><div><b>{cameras.length} registered {cameras.length === 1 ? "camera" : "cameras"}</b><p>Camera sources are registered here. Live stream processing is a later milestone.</p></div><div className="camera-summary-status"><span className="green-dot" /> API connected</div></section>
+              {cameras.length ? <section className="camera-grid">{cameras.map((camera) => <article className="camera-card" key={camera.id}><div className="camera-card-top"><div className="camera-card-icon"><Icon name="camera" size={20} /></div><StatusPill status={camera.status} /></div><h2>{camera.name}</h2><p className="camera-location">{camera.location || "Location not set"}</p><div className="camera-card-meta"><span>ADDED {camera.created_at ? new Date(camera.created_at).toLocaleDateString() : "—"}</span><span className="camera-id">{camera.id.slice(0, 8)}</span></div><div className="camera-card-actions"><button onClick={() => setCameraModal(camera)}><Icon name="edit" size={15} /> Edit</button><button className="danger-action" onClick={() => removeCamera(camera)}><Icon name="trash" size={15} /> Remove</button></div></article>)}</section> : <div className="empty-cameras"><div className="empty-camera-art"><span /><i /><b /></div><h2>No cameras registered</h2><p>Add a camera record to associate it with uploaded traffic footage.</p><button className="button button-primary" onClick={() => setCameraModal({})}><Icon name="plus" size={17} /> Add your first camera</button></div>}
+            </>
+          )}
+          <footer className="page-footer"><span>Traffic Intelligence</span><span>YOLO26m <i /> ByteTrack <i /> SegFormer B2</span></footer>
+        </div>
+      </main>
+
+      {cameraModal && <CameraForm camera={cameraModal.id ? cameraModal : null} onClose={() => setCameraModal(null)} onSave={saveCamera} busy={cameraBusy} />}
+      {toast && <div className="toast"><span className="toast-check"><Icon name="check" size={15} /></span>{toast}</div>}
+    </div>
+  );
+}
+
+function capitalize(value = "") { return value.charAt(0).toUpperCase() + value.slice(1); }
+function formatVideoTime(seconds = 0) { return `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`; }
+
+export default App;

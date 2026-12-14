@@ -12,6 +12,7 @@ from app.services.video_processing import (
     MAX_UPLOAD_BYTES,
     OUTPUT_DIR,
     UPLOAD_DIR,
+    _make_browser_compatible_video,
     create_processing_session,
     get_owned_processing_session,
     mark_processing_session_failed,
@@ -213,6 +214,7 @@ def _completed_output(session_id: UUID, user, filename: str):
 @router.get("/jobs/{session_id}/video")
 def get_processed_video(session_id: UUID, user=Depends(get_current_user)):
     path = _completed_output(session_id, user, "automatic_counted_traffic.mp4")
+    _make_browser_compatible_video(path)
     return FileResponse(path, media_type="video/mp4", filename=path.name)
 
 
