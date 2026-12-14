@@ -13,6 +13,7 @@ from torch.nn.functional import interpolate
 import csv
 import json
 import os
+import time
 from collections import defaultdict
 
 
@@ -24,6 +25,7 @@ VIDEO_PATH = os.getenv("TRAFFIC_VIDEO_PATH", "data/videos/traffic.mp4")
 VIDEO_SOURCE = int(VIDEO_PATH) if VIDEO_PATH.isdecimal() else VIDEO_PATH
 STOP_FILE_PATH = os.getenv("TRAFFIC_STOP_FILE")
 PROGRESS_PATH = os.getenv("TRAFFIC_PROGRESS_PATH")
+LIVE_FRAME_PATH = os.getenv("TRAFFIC_LIVE_FRAME_PATH")
 OUTPUT_PATH = os.getenv(
     "TRAFFIC_OUTPUT_PATH", "data/output/automatic_counted_traffic.mp4"
 )
@@ -436,6 +438,40 @@ def write_live_progress(video_second, visible_vehicle_count, congestion_level):
     temporary_path.write_text(json.dumps(progress), encoding="utf-8")
     temporary_path.replace(progress_path)
 
+
+def write_live_frame(frame):
+    if not LIVE_FRAME_PATH:
+        return
+
+    height, width = frame.shape[:2]
+    scale = min(1.0, 1280 / max(height, width))
+    if scale < 1.0:
+        frame = cv2.resize(
+            frame,
+            (int(width * scale), int(height * scale)),
+            interpolation=cv2.INTER_AREA,
+        )
+
+    success, encoded = cv2.imencode(
+        ".jpg",
+        frame,
+        [cv2.IMWRITE_JPEG_QUALITY, 75],
+    )
+    if not success:
+        return
+
+    frame_path = Path(LIVE_FRAME_PATH)
+    frame_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = frame_path.with_name(f"{frame_path.name}.tmp")
+    temporary_path.write_bytes(encoded.tobytes())
+    for attempt in range(5):
+        try:
+            temporary_path.replace(frame_path)
+            return
+        except PermissionError:
+            if attempt < 4:
+                time.sleep(0.02)
+
 # ==========================================
 # PROCESS VIDEO
 # ==========================================
@@ -663,6 +699,9 @@ while True:
         y_offset += 22
 
     writer.write(frame)
+
+    if LIVE_FRAME_PATH and frame_number % max(1, int(fps / 5)) == 0:
+        write_live_frame(frame)
 
     if current_second != last_progress_second:
         write_live_progress(

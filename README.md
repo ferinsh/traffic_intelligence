@@ -173,9 +173,9 @@ stopped through the authenticated `POST /processing/cameras/{camera_id}/start`
 and `/stop` endpoints. Webcam indexes such as `0` are also accepted. A camera
 session uses the same single worker as uploaded videos; the annotated video and
 analytics are finalized and saved when the stream is stopped. While it runs,
-the dashboard polls an authenticated live-analytics endpoint for counts,
-recent crossing events and a rolling five-minute congestion chart. It does not
-yet show a live video preview.
+the dashboard polls authenticated endpoints for counts, recent crossing events,
+a rolling five-minute congestion chart and an annotated-frame preview refreshed
+at up to approximately four frames per second.
 
 Before submitting videos, run
 `backend/sql/001_processing_session_ownership.sql` in the Supabase SQL Editor.
@@ -286,9 +286,9 @@ Used for persistent storage of:
 ## 4. Target System Architecture
 
 The long-term architecture separates the computer vision engine, backend API,
-database and frontend. The current implementation supports uploaded-video
-jobs through one local background worker. Live camera processing, dedicated
-workers and WebSocket updates shown below are planned, not implemented.
+database and frontend. The current implementation supports uploaded-video jobs
+and one live camera stream through a local background worker. Dedicated workers
+and WebSocket updates shown below are planned, not implemented.
 
 ```text
                   REACT FRONTEND
@@ -448,8 +448,8 @@ current schema unchanged.
   at a time; simultaneous feeds are not supported.
 - **Live camera processing:** configured camera sources can be started and
   stopped, and live counts, crossing events and recent congestion samples are
-  shown in the dashboard. There is no live video preview; the full analytics
-  and processed video are finalized after stopping the stream.
+  shown in the dashboard. The annotated preview refreshes at up to about four
+  frames per second; the full video and analytics are finalized after stopping.
 - **Analytics:** the dashboard charts one completed session at a time. There
   is no cross-session history or comparison view.
 
@@ -477,7 +477,7 @@ Current development status:
 | 5 | Processing manager | Partial: sequential local video and camera worker |
 | 6 | React web dashboard | Initial dashboard implemented |
 | 7 | User authentication | Partial: Supabase login and protected API |
-| 8 | Live camera processing | Partial: start/stop with live analytics; no preview |
+| 8 | Live camera processing | Partial: start/stop, live analytics and snapshot preview |
 | 9 | Multi-camera support | Partial: camera CRUD, one live stream at a time |
 | 10 | Integration, testing and deployment | In progress |
 

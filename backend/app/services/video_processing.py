@@ -441,6 +441,9 @@ class VideoProcessingManager:
                     "TRAFFIC_PROGRESS_PATH": str(
                         output_dir / "live_progress.json"
                     ),
+                    "TRAFFIC_LIVE_FRAME_PATH": str(
+                        output_dir / "live_frame.jpg"
+                    ),
                 }
             )
             log_path = output_dir / "processing.log"

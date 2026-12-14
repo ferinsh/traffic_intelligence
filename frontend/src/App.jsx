@@ -196,6 +196,7 @@ function App() {
   const [analytics, setAnalytics] = useState({ vehicle_events: [], traffic_statistics: [] });
   const [liveProgress, setLiveProgress] = useState(null);
   const [videoObjectUrl, setVideoObjectUrl] = useState("");
+  const [liveFrameObjectUrl, setLiveFrameObjectUrl] = useState("");
   const [selectedCameraId, setSelectedCameraId] = useState("");
   const [file, setFile] = useState(null);
   const [dragOver, setDragOver] = useState(false);
@@ -256,6 +257,43 @@ function App() {
     if (videoObjectUrl) URL.revokeObjectURL(videoObjectUrl);
   }, [videoObjectUrl]);
 
+  useEffect(() => () => {
+    if (liveFrameObjectUrl) URL.revokeObjectURL(liveFrameObjectUrl);
+  }, [liveFrameObjectUrl]);
+
+  useEffect(() => {
+    if (!authToken || session?.source_type !== "camera" || !session?.session_id
+      || !["pending", "processing"].includes(session.status)) return undefined;
+    let cancelled = false;
+    let timer;
+
+    async function pollLiveFrame() {
+      try {
+        const response = await request(
+          `/processing/sessions/${session.session_id}/live-frame`,
+          { token: authToken },
+        );
+        if (response && !cancelled) {
+          const nextUrl = URL.createObjectURL(await response.blob());
+          setLiveFrameObjectUrl((current) => {
+            if (current) URL.revokeObjectURL(current);
+            return nextUrl;
+          });
+        }
+      } catch (err) {
+        if (!cancelled) setError(err.message);
+      } finally {
+        if (!cancelled) timer = window.setTimeout(pollLiveFrame, 250);
+      }
+    }
+
+    pollLiveFrame();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [authToken, session?.session_id, session?.source_type, session?.status]);
+
   useEffect(() => {
     if (!authToken || !session?.session_id || ["completed", "failed"].includes(session.status)) return undefined;
     let cancelled = false;
@@ -290,6 +328,12 @@ function App() {
         } else if (updated.status === "failed") {
           setError(updated.error || "Video processing failed");
           await loadCameras();
+        }
+        if (["completed", "failed"].includes(updated.status)) {
+          setLiveFrameObjectUrl((current) => {
+            if (current) URL.revokeObjectURL(current);
+            return "";
+          });
         }
       } catch (err) {
         if (!cancelled) setError(err.message);
@@ -337,6 +381,8 @@ function App() {
     setAnalytics({ vehicle_events: [], traffic_statistics: [] });
     setLiveProgress(null);
     setSelectedCameraId("");
+    if (liveFrameObjectUrl) URL.revokeObjectURL(liveFrameObjectUrl);
+    setLiveFrameObjectUrl("");
     if (videoObjectUrl) URL.revokeObjectURL(videoObjectUrl);
     setVideoObjectUrl("");
   }
@@ -352,6 +398,8 @@ function App() {
     setError("");
     setAnalytics({ vehicle_events: [], traffic_statistics: [] });
     setLiveProgress(null);
+    if (liveFrameObjectUrl) URL.revokeObjectURL(liveFrameObjectUrl);
+    setLiveFrameObjectUrl("");
     if (videoObjectUrl) URL.revokeObjectURL(videoObjectUrl);
     setVideoObjectUrl("");
     try {
@@ -425,6 +473,8 @@ function App() {
         });
         setAnalytics({ vehicle_events: [], traffic_statistics: [] });
         setLiveProgress(null);
+        if (liveFrameObjectUrl) URL.revokeObjectURL(liveFrameObjectUrl);
+        setLiveFrameObjectUrl("");
         if (videoObjectUrl) URL.revokeObjectURL(videoObjectUrl);
         setVideoObjectUrl("");
         setSession(created);
@@ -517,7 +567,7 @@ function App() {
               </section>
 
               <section className="lower-grid">
-                <article className="panel video-panel"><div className="panel-heading"><div><div className="eyebrow">PROCESSED FOOTAGE</div><h2>{completed ? session.input_filename || "Video analysis" : "Video preview"}</h2></div>{completed && <span className="complete-badge"><Icon name="check" size={14} /> Complete</span>}</div>{videoObjectUrl ? <video className="processed-video" controls preload="metadata" src={videoObjectUrl} /> : <div className="video-empty"><div className="video-frame"><span className="frame-corner top-left" /><span className="frame-corner top-right" /><span className="frame-corner bottom-left" /><span className="frame-corner bottom-right" /><div className="road-lines"><i /><i /><i /></div><div className="vehicle-box box-one" /><div className="vehicle-box box-two" /><div className="video-center-icon"><Icon name="play" size={20} /></div><span className="video-time">00:00 / —</span></div><p>{completed ? (isLoadingVideo ? "Loading protected video…" : "Load the processed video when you're ready to review it.") : "Your annotated video will appear here after processing."}</p>{completed && !isLoadingVideo && <button className="video-load-button" onClick={() => loadProcessedVideo(session.session_id).catch((err) => setError(err.message))}><Icon name="play" size={15} /> Load processed video</button>}</div>}{completed && <div className="download-row"><button onClick={() => downloadOutput(`/processing/jobs/${session.session_id}/traffic-flow`, "traffic_flow.csv")}><Icon name="download" size={16} /> Traffic flow CSV</button><button onClick={() => downloadOutput(`/processing/jobs/${session.session_id}/vehicle-events`, "vehicle_events.csv")}><Icon name="download" size={16} /> Vehicle events CSV</button><button onClick={() => downloadOutput(`/processing/jobs/${session.session_id}/congestion`, "congestion_analysis.csv")}><Icon name="download" size={16} /> Congestion CSV</button></div>}</article>
+                <article className="panel video-panel"><div className="panel-heading"><div><div className="eyebrow">{liveCameraProcessing ? "LIVE CAMERA PREVIEW" : "PROCESSED FOOTAGE"}</div><h2>{liveCameraProcessing ? session.camera_name || "Live camera" : completed ? session.input_filename || "Video analysis" : "Video preview"}</h2></div>{completed && <span className="complete-badge"><Icon name="check" size={14} /> Complete</span>}</div>{liveCameraProcessing && liveFrameObjectUrl ? <img className="processed-video live-preview" src={liveFrameObjectUrl} alt="Live annotated camera stream" /> : videoObjectUrl ? <video className="processed-video" controls preload="metadata" src={videoObjectUrl} /> : <div className="video-empty"><div className="video-frame"><span className="frame-corner top-left" /><span className="frame-corner top-right" /><span className="frame-corner bottom-left" /><span className="frame-corner bottom-right" /><div className="road-lines"><i /><i /><i /></div><div className="vehicle-box box-one" /><div className="vehicle-box box-two" /><div className="video-center-icon"><Icon name="play" size={20} /></div><span className="video-time">00:00 / —</span></div><p>{completed ? (isLoadingVideo ? "Loading protected video…" : "Load the processed video when you're ready to review it.") : liveCameraProcessing ? "Waiting for the first annotated camera frame…" : "Your annotated video will appear here after processing."}</p>{completed && !isLoadingVideo && <button className="video-load-button" onClick={() => loadProcessedVideo(session.session_id).catch((err) => setError(err.message))}><Icon name="play" size={15} /> Load processed video</button>}</div>}{completed && <div className="download-row"><button onClick={() => downloadOutput(`/processing/jobs/${session.session_id}/traffic-flow`, "traffic_flow.csv")}><Icon name="download" size={16} /> Traffic flow CSV</button><button onClick={() => downloadOutput(`/processing/jobs/${session.session_id}/vehicle-events`, "vehicle_events.csv")}><Icon name="download" size={16} /> Vehicle events CSV</button><button onClick={() => downloadOutput(`/processing/jobs/${session.session_id}/congestion`, "congestion_analysis.csv")}><Icon name="download" size={16} /> Congestion CSV</button></div>}</article>
                 <article className="panel events-panel"><div className="panel-heading"><div><div className="eyebrow">CROSSING LOG</div><h2>Recent vehicle events</h2></div><span className="event-count">{showAnalytics ? (liveCameraProcessing ? liveProgress?.total_vehicles || 0 : analytics.vehicle_events.length) : 0}</span></div>{recentEvents.length ? <div className="event-list">{recentEvents.map((event) => <div className="event-row" key={event.id}><span className={`vehicle-avatar ${event.vehicle_type}`}><Icon name="car" size={16} /></span><span className="event-name"><b>{capitalize(event.vehicle_type)}</b><small>Tracking ID {event.tracking_id}</small></span><span className="event-time">{formatVideoTime(event.video_time_seconds)}</span><span className="confidence">{Math.round(event.confidence * 100)}%</span></div>)}</div> : <div className="events-empty"><div className="empty-icon"><Icon name="file" /></div><b>No vehicle events yet</b><p>{liveCameraProcessing ? "Live crossing events will appear here." : "Crossing events from your latest analysis will show here."}</p></div>}<div className="panel-foot"><span>Detection and tracking by YOLO26m + ByteTrack</span><span className="green-dot" /></div></article>
               </section>
 

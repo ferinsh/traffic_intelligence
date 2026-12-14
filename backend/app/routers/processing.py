@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from app.auth import get_current_user
 from app.services.video_processing import (
@@ -315,6 +315,33 @@ def get_live_session_analytics(session_id: UUID, user=Depends(get_current_user))
             ) from exc
 
     return {"session_id": str(session_id), "status": session["status"], **progress}
+
+
+@router.get("/sessions/{session_id}/live-frame")
+def get_live_session_frame(session_id: UUID, user=Depends(get_current_user)):
+    session = _owned_session(session_id, user)
+    camera_session_marker = OUTPUT_DIR / str(session_id) / "camera_session"
+    if not camera_session_marker.is_file():
+        raise HTTPException(
+            status_code=409,
+            detail="Live frames are only available for camera sessions",
+        )
+    if session["status"] not in {"pending", "processing"}:
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    frame_path = OUTPUT_DIR / str(session_id) / "live_frame.jpg"
+    if not frame_path.is_file():
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    try:
+        frame_bytes = frame_path.read_bytes()
+    except FileNotFoundError:
+        # The counter may replace the frame between the existence check and read.
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    return Response(
+        content=frame_bytes,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-store, max-age=0"},
+    )
 
 
 def _completed_output(session_id: UUID, user, filename: str):
