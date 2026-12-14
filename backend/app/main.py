@@ -1,6 +1,13 @@
-from fastapi import FastAPI
+import logging
 
-from app.routers import cameras, auth
+from fastapi import FastAPI
+from fastapi.concurrency import run_in_threadpool
+
+from app.routers import cameras, auth, processing
+from app.services.video_processing import mark_interrupted_sessions_failed
+
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="Traffic Intelligence API",
@@ -18,3 +25,12 @@ def home():
 
 app.include_router(auth.router)
 app.include_router(cameras.router)
+app.include_router(processing.router)
+
+
+@app.on_event("startup")
+async def recover_interrupted_processing_sessions():
+    try:
+        await run_in_threadpool(mark_interrupted_sessions_failed)
+    except Exception:
+        logger.exception("Could not recover interrupted processing sessions")

@@ -152,6 +152,46 @@ The system currently generates:
 | `vehicle_events.csv` | Individual vehicle crossing events |
 | `congestion_analysis.csv` | Per-second congestion measurements |
 
+### 2.9 FastAPI Video Processing
+
+The backend invokes the existing automatic counter in a separate process, so
+the API process does not load the CV models. Authenticated uploads create a
+Supabase processing session. The backend records the session status, individual
+vehicle events, per-minute traffic flow and per-second congestion samples in
+Supabase. One background worker runs video inference at a time. Uploaded files
+are limited to 2 GB and stored under `data/uploads/`; per-session outputs are
+stored under `data/output/jobs/`.
+
+Before submitting videos, run
+`backend/sql/001_processing_session_ownership.sql` in the Supabase SQL Editor.
+It adds session ownership for uploaded videos and an error message field. The
+API enforces the authenticated owner even though its Supabase Secret key can
+bypass Row Level Security. If a backend restart interrupts a job, startup marks
+its pending or processing session as failed.
+
+Run the API from the project root with the project virtual environment:
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --reload
+```
+
+Send the video bytes as the request body (rather than multipart form data):
+
+```powershell
+curl.exe -X POST "http://127.0.0.1:8000/processing/jobs?filename=traffic.mp4" `
+  -H "Authorization: Bearer <access-token>" `
+  -H "Content-Type: application/octet-stream" `
+  --data-binary "@data/videos/traffic.mp4"
+```
+
+Poll `GET /processing/jobs/{session_id}` until its status is `completed` or
+`failed`. `GET /processing/sessions/{session_id}/analytics` returns paginated
+vehicle events and traffic statistics. Completed sessions include links to the
+processed video and CSV outputs. Add `camera_id` as a query parameter when the
+uploaded video belongs to one of the user's registered cameras. Video files
+remain on the backend machine in this local-development stage; live camera
+processing and Supabase Storage are later steps.
+
 ---
 
 ## 3. Technology Stack

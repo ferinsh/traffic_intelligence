@@ -11,6 +11,7 @@ from transformers import (
 from torch.nn.functional import interpolate
 
 import csv
+import os
 from collections import defaultdict
 
 
@@ -18,8 +19,10 @@ from collections import defaultdict
 # CONFIGURATION
 # ==========================================
 
-VIDEO_PATH = "data/videos/traffic.mp4"
-OUTPUT_PATH = "data/output/automatic_counted_traffic.mp4"
+VIDEO_PATH = os.getenv("TRAFFIC_VIDEO_PATH", "data/videos/traffic.mp4")
+OUTPUT_PATH = os.getenv(
+    "TRAFFIC_OUTPUT_PATH", "data/output/automatic_counted_traffic.mp4"
+)
 
 SEGMENTATION_MODEL = "nvidia/segformer-b2-finetuned-ade-512-512"
 DETECTION_MODEL = "yolo26m.pt"
@@ -31,10 +34,14 @@ LINE_POSITION = 0.65
 CONFIDENCE = 0.25
 IMAGE_SIZE = 1280
 
-FLOW_CSV_PATH = "data/output/traffic_flow.csv"
-EVENTS_CSV_PATH = "data/output/vehicle_events.csv"
+FLOW_CSV_PATH = os.getenv("TRAFFIC_FLOW_CSV_PATH", "data/output/traffic_flow.csv")
+EVENTS_CSV_PATH = os.getenv(
+    "TRAFFIC_EVENTS_CSV_PATH", "data/output/vehicle_events.csv"
+)
 
-CONGESTION_CSV_PATH = "data/output/congestion_analysis.csv"
+CONGESTION_CSV_PATH = os.getenv(
+    "TRAFFIC_CONGESTION_CSV_PATH", "data/output/congestion_analysis.csv"
+)
 
 # Initial thresholds — we'll calibrate these using actual footage.
 LOW_TRAFFIC_MAX = 5

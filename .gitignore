@@ -41,6 +41,7 @@ runs/
 # --- Data: large videos and generated outputs ---
 data/videos/
 data/output/
+data/uploads/
 *.mp4
 *.avi
 *.mov

@@ -1,0 +1,234 @@
+from pathlib import Path
+import logging
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse
+
+from app.auth import get_current_user
+from app.services.video_processing import (
+    ALLOWED_VIDEO_SUFFIXES,
+    MAX_UPLOAD_BYTES,
+    OUTPUT_DIR,
+    UPLOAD_DIR,
+    create_processing_session,
+    get_owned_processing_session,
+    mark_processing_session_failed,
+    supabase,
+    video_processing_manager,
+)
+
+
+router = APIRouter(prefix="/processing", tags=["Video Processing"])
+logger = logging.getLogger(__name__)
+
+
+def _owned_session(session_id: UUID, user):
+    session = get_owned_processing_session(session_id, user.id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Processing session not found")
+    return session
+
+
+def _get_owned_camera(camera_id: UUID, owner_id: str):
+    return (
+        supabase.table("cameras")
+        .select("id")
+        .eq("id", str(camera_id))
+        .eq("owner_id", owner_id)
+        .execute()
+    )
+
+
+def _session_response(session):
+    session_id = session["id"]
+    response = {
+        "session_id": session_id,
+        "camera_id": session.get("camera_id"),
+        "source_type": session["source_type"],
+        "status": session["status"],
+        "started_at": session.get("started_at"),
+        "ended_at": session.get("ended_at"),
+        "total_vehicles": session.get("total_vehicles", 0),
+        "error": session.get("error_message"),
+    }
+    if session["status"] == "completed":
+        response["output_video_url"] = f"/processing/sessions/{session_id}/video"
+        response["analytics_url"] = f"/processing/sessions/{session_id}/analytics"
+        response["traffic_flow_url"] = f"/processing/jobs/{session_id}/traffic-flow"
+        response["vehicle_events_url"] = f"/processing/jobs/{session_id}/vehicle-events"
+        response["congestion_url"] = f"/processing/jobs/{session_id}/congestion"
+    return response
+
+
+@router.post("/jobs", status_code=status.HTTP_202_ACCEPTED)
+async def submit_video(
+    request: Request,
+    filename: str,
+    camera_id: UUID | None = None,
+    user=Depends(get_current_user),
+):
+    """Upload raw video bytes and queue an owned Supabase processing session."""
+    suffix = Path(filename).suffix.lower()
+    if suffix not in ALLOWED_VIDEO_SUFFIXES:
+        raise HTTPException(
+            status_code=415,
+            detail="Supported video formats are MP4, AVI, MOV, and MKV",
+        )
+
+    if camera_id is not None:
+        camera_response = await run_in_threadpool(
+            _get_owned_camera,
+            camera_id,
+            str(user.id),
+        )
+        if not camera_response.data:
+            raise HTTPException(status_code=404, detail="Camera not found")
+
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            declared_size = int(content_length)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length")
+        if declared_size > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Video exceeds the 2 GB limit")
+
+    session_id = uuid4()
+    created_session = None
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    input_path = UPLOAD_DIR / f"{session_id}{suffix}"
+    bytes_written = 0
+    try:
+        with input_path.open("wb") as video_file:
+            async for chunk in request.stream():
+                bytes_written += len(chunk)
+                if bytes_written > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="Video exceeds the 2 GB limit",
+                    )
+                video_file.write(chunk)
+        if bytes_written == 0:
+            raise HTTPException(status_code=400, detail="Uploaded video is empty")
+
+        session = await run_in_threadpool(
+            create_processing_session,
+            str(user.id),
+            camera_id,
+        )
+        created_session = session
+        session_id = UUID(session["id"])
+        video_processing_manager.submit(session_id, str(user.id), input_path)
+    except HTTPException:
+        input_path.unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        logger.exception("Could not create or queue video processing session")
+        input_path.unlink(missing_ok=True)
+        if created_session is not None:
+            try:
+                await run_in_threadpool(
+                    mark_processing_session_failed,
+                    session_id,
+                    str(user.id),
+                    "The backend could not queue this video for processing.",
+                )
+            except Exception:
+                logger.exception("Could not mark unqueued session as failed")
+        raise HTTPException(
+            status_code=500,
+            detail="Could not create or queue the processing session",
+        ) from exc
+
+    return {
+        **_session_response(session),
+        "input_filename": Path(filename).name,
+    }
+
+
+@router.get("/jobs/{session_id}")
+def get_processing_job(session_id: UUID, user=Depends(get_current_user)):
+    return _session_response(_owned_session(session_id, user))
+
+
+@router.get("/sessions/{session_id}")
+def get_processing_session(session_id: UUID, user=Depends(get_current_user)):
+    return _session_response(_owned_session(session_id, user))
+
+
+@router.get("/sessions/{session_id}/analytics")
+def get_session_analytics(
+    session_id: UUID,
+    limit: int = Query(default=1000, ge=1, le=5000),
+    offset: int = Query(default=0, ge=0),
+    user=Depends(get_current_user),
+):
+    session = _owned_session(session_id, user)
+    if session["status"] != "completed":
+        raise HTTPException(status_code=409, detail="Processing session is not complete")
+
+    events = (
+        supabase.table("vehicle_events")
+        .select(
+            "id, tracking_id, vehicle_type, confidence, video_time_seconds, occurred_at"
+        )
+        .eq("session_id", str(session_id))
+        .order("video_time_seconds")
+        .range(offset, offset + limit - 1)
+        .execute()
+    )
+    statistics = (
+        supabase.table("traffic_statistics")
+        .select(
+            "id, video_time_seconds, visible_vehicles, cars, motorcycles, buses, "
+            "trucks, congestion_level, recorded_at"
+        )
+        .eq("session_id", str(session_id))
+        .order("video_time_seconds")
+        .range(offset, offset + limit - 1)
+        .execute()
+    )
+    return {
+        "session_id": str(session_id),
+        "offset": offset,
+        "limit": limit,
+        "vehicle_events": events.data,
+        "traffic_statistics": statistics.data,
+    }
+
+
+def _completed_output(session_id: UUID, user, filename: str):
+    session = _owned_session(session_id, user)
+    if session["status"] != "completed":
+        raise HTTPException(status_code=409, detail="Processing session is not complete")
+    path = OUTPUT_DIR / str(session_id) / filename
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Processing output not found")
+    return path
+
+
+@router.get("/sessions/{session_id}/video")
+@router.get("/jobs/{session_id}/video")
+def get_processed_video(session_id: UUID, user=Depends(get_current_user)):
+    path = _completed_output(session_id, user, "automatic_counted_traffic.mp4")
+    return FileResponse(path, media_type="video/mp4", filename=path.name)
+
+
+@router.get("/jobs/{session_id}/traffic-flow")
+def get_traffic_flow(session_id: UUID, user=Depends(get_current_user)):
+    path = _completed_output(session_id, user, "traffic_flow.csv")
+    return FileResponse(path, media_type="text/csv", filename=path.name)
+
+
+@router.get("/jobs/{session_id}/vehicle-events")
+def get_vehicle_events(session_id: UUID, user=Depends(get_current_user)):
+    path = _completed_output(session_id, user, "vehicle_events.csv")
+    return FileResponse(path, media_type="text/csv", filename=path.name)
+
+
+@router.get("/jobs/{session_id}/congestion")
+def get_congestion(session_id: UUID, user=Depends(get_current_user)):
+    path = _completed_output(session_id, user, "congestion_analysis.csv")
+    return FileResponse(path, media_type="text/csv", filename=path.name)
