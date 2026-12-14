@@ -230,6 +230,17 @@ For a deployed frontend, set `VITE_API_BASE_URL` to the backend URL and
 configure FastAPI CORS for that frontend origin. The access token remains in
 browser memory and is cleared when the page reloads or the user signs out.
 
+### Running the automated tests
+
+The backend and data-processing unit tests use Python's built-in `unittest`
+framework and mocked Supabase/FFmpeg calls. They do not download model weights,
+run GPU inference, or access a live Supabase project. Run them from the project
+root using the project virtual environment:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
 ---
 
 ## 3. Technology Stack
