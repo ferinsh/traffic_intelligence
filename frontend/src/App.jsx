@@ -277,6 +277,7 @@ function App() {
   const [historyHasMore, setHistoryHasMore] = useState(false);
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
   const [session, setSession] = useState(null);
+  const [queueInfo, setQueueInfo] = useState({ jobs: [], queued_count: 0, running_count: 0 });
   const [analytics, setAnalytics] = useState({ vehicle_events: [], traffic_statistics: [] });
   const [liveProgress, setLiveProgress] = useState(null);
   const [videoObjectUrl, setVideoObjectUrl] = useState("");
@@ -326,6 +327,11 @@ function App() {
     const data = await requestJson("/cameras/", { token: authToken });
     setCameras(data.cameras || []);
     setSelectedCameraId((current) => current || data.cameras?.[0]?.id || "");
+  }, [authToken]);
+
+  const loadQueue = useCallback(async () => {
+    const data = await requestJson("/processing/queue", { token: authToken });
+    setQueueInfo(data || { jobs: [], queued_count: 0, running_count: 0 });
   }, [authToken]);
 
   const loadHistory = useCallback(async (offset = 0, append = false) => {
@@ -385,6 +391,25 @@ function App() {
   }, [authToken, loadCameras]);
 
   useEffect(() => {
+    if (!authToken) {
+      setQueueInfo({ jobs: [], queued_count: 0, running_count: 0 });
+      return undefined;
+    }
+    let cancelled = false;
+    async function refreshQueue() {
+      try {
+        const data = await requestJson("/processing/queue", { token: authToken });
+        if (!cancelled) setQueueInfo(data || { jobs: [], queued_count: 0, running_count: 0 });
+      } catch (err) {
+        if (!cancelled) setError(err.message);
+      }
+    }
+    refreshQueue();
+    const timer = window.setInterval(refreshQueue, 2000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [authToken]);
+
+  useEffect(() => {
     if (!authToken || view !== "history") return;
     loadHistory().catch((err) => setError(err.message));
   }, [authToken, view, loadHistory]);
@@ -431,7 +456,7 @@ function App() {
   }, [authToken, session?.session_id, session?.source_type, session?.status]);
 
   useEffect(() => {
-    if (!authToken || !session?.session_id || ["completed", "failed"].includes(session.status)) return undefined;
+    if (!authToken || !session?.session_id || ["completed", "failed", "cancelled"].includes(session.status)) return undefined;
     let cancelled = false;
     async function poll() {
       try {
@@ -465,7 +490,7 @@ function App() {
           setError(updated.error || "Video processing failed");
           await loadCameras();
         }
-        if (["completed", "failed"].includes(updated.status)) {
+        if (["completed", "failed", "cancelled"].includes(updated.status)) {
           setLiveFrameObjectUrl((current) => {
             if (current) URL.revokeObjectURL(current);
             return "";
@@ -524,6 +549,7 @@ function App() {
     setHistoryHasMore(false);
     setIsLoadingHistory(false);
     setSession(null);
+    setQueueInfo({ jobs: [], queued_count: 0, running_count: 0 });
     setAnalytics({ vehicle_events: [], traffic_statistics: [] });
     setLiveProgress(null);
     setSelectedCameraId("");
@@ -531,6 +557,22 @@ function App() {
     setLiveFrameObjectUrl("");
     if (videoObjectUrl) URL.revokeObjectURL(videoObjectUrl);
     setVideoObjectUrl("");
+  }
+
+  async function cancelVideo(sessionId) {
+    try {
+      const result = await requestJson(`/processing/sessions/${sessionId}/cancel`, {
+        method: "POST",
+        token: authToken,
+      });
+      setSession((current) => current?.session_id === sessionId
+        ? { ...current, cancellation_requested: true, status: result.status === "cancelled" ? "cancelled" : current.status }
+        : current);
+      setToast(result.status === "cancelled" ? "Queued video cancelled." : "Cancellation requested. The worker is stopping cleanly.");
+      await loadQueue();
+    } catch (err) {
+      setError(err.message || "Could not cancel video processing");
+    }
   }
 
   async function submitVideo(event) {
@@ -725,9 +767,12 @@ function App() {
                 <button className="button button-primary analyze-button" disabled={!file || isUploading || processing}>{isUploading ? "Uploading…" : processing ? "Processing…" : <><Icon name="play" size={16} /> Analyze video</>}</button>
               </form>
 
-              {processing && <section className="processing-banner"><div className="processing-spinner" /><div><b>{session.source_type === "camera" ? `Processing ${session.camera_name || "live camera"}` : `Analyzing ${session.input_filename || "your video"}`}</b><p>{session.source_type === "camera" ? "The camera stream is being analyzed. Stop it from the Cameras page to save the results." : "The video is queued for the CV worker. This page updates automatically."}</p></div><span className={`job-status ${session.status}`}>{session.status}</span></section>}
+              {processing && <section className="processing-banner"><div className="processing-spinner" /><div><b>{session.source_type === "camera" ? `Processing ${session.camera_name || "live camera"}` : `Analyzing ${session.input_filename || "your video"}`}</b><p>{session.source_type === "camera" ? "The camera stream is being analyzed. Stop it from the Cameras page to save the results." : session.cancellation_requested ? "Cancellation requested. The current frame will finish before the worker exits." : "The video is queued for the CV worker. This page updates automatically."}</p></div><span className={`job-status ${session.cancellation_requested ? "cancellation_requested" : session.status}`}>{session.cancellation_requested ? "stopping" : session.status}</span>{session.source_type === "video" && <button className="button button-quiet cancel-job-button" disabled={session.cancellation_requested} onClick={() => cancelVideo(session.session_id)}>{session.cancellation_requested ? "Stopping…" : "Cancel video"}</button>}</section>}
 
               {session?.status === "failed" && <section className="processing-banner failed-banner"><div className="failed-icon">!</div><div><b>Analysis could not be completed</b><p>{session.error || "Review the processing log and try another video."}</p></div><span className="job-status failed">failed</span></section>}
+              {session?.status === "cancelled" && <section className="processing-banner cancelled-banner"><div className="failed-icon">×</div><div><b>Video processing cancelled</b><p>The worker stopped at a frame boundary and saved no partial analytics.</p></div><span className="job-status cancelled">cancelled</span></section>}
+
+              {queueInfo.jobs.length > 0 && <section className="panel queue-panel" aria-label="Processing queue"><div className="queue-heading"><div><div className="eyebrow">WORKER QUEUE</div><h2>Processing jobs</h2></div><span>{queueInfo.running_count} running · {queueInfo.queued_count} queued</span></div><div className="queue-list">{queueInfo.jobs.map((job) => <article className="queue-row" key={job.session_id}><span className={`queue-type-icon ${job.source_type}`}><Icon name={job.source_type === "camera" ? "camera" : "file"} size={16} /></span><span className="queue-job-info"><b>{job.source_type === "camera" ? "Camera stream" : "Uploaded video"}</b><small>Session {job.session_id.slice(0, 8)}{job.cancellation_requested ? " · stopping gracefully" : ""}</small></span><span className={`job-status ${job.status}`}>{job.status === "processing" || job.status === "finalizing" ? "running" : job.status === "cancellation_requested" ? "stopping" : job.queue_position ? `#${job.queue_position} in queue` : job.status}</span>{job.source_type === "video" && <button className="queue-cancel-button" disabled={job.cancellation_requested || job.status === "finalizing"} onClick={() => cancelVideo(job.session_id)}>{job.cancellation_requested ? "Stopping…" : job.status === "finalizing" ? "Saving…" : "Cancel"}</button>}</article>)}</div></section>}
 
               <section className="stats-grid">
                 <StatCard icon="car" label="Vehicles counted" value={showAnalytics ? session.total_vehicles : "—"} note={liveCameraProcessing ? "Unique crossings · live" : completed ? "Unique line crossings" : "Run an analysis to see counts"} tone="mint" />

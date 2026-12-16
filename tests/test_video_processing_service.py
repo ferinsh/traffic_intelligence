@@ -52,7 +52,23 @@ class FakeExecutor:
 
     def submit(self, function, *args):
         self.submissions.append((function, args))
-        return SimpleNamespace()
+        return FakeFuture()
+
+
+class FakeFuture:
+    def __init__(self, cancel_result=True, running=False, done=False):
+        self.cancel_result = cancel_result
+        self.is_running = running
+        self.is_done = done
+
+    def cancel(self):
+        return self.cancel_result
+
+    def running(self):
+        return self.is_running
+
+    def done(self):
+        return self.is_done
 
 
 class VideoProcessingServiceTests(unittest.TestCase):
@@ -135,7 +151,7 @@ class VideoProcessingServiceTests(unittest.TestCase):
         output_dir = output_root / session_id
         statuses = []
 
-        def fake_run(command, **kwargs):
+        def fake_popen(command, **kwargs):
             environment = kwargs["env"]
             Path(environment["TRAFFIC_OUTPUT_PATH"]).write_bytes(b"video")
             for name in (
@@ -144,7 +160,7 @@ class VideoProcessingServiceTests(unittest.TestCase):
                 "TRAFFIC_CONGESTION_CSV_PATH",
             ):
                 Path(environment[name]).write_text("header\n", encoding="utf-8")
-            return SimpleNamespace(returncode=0)
+            return SimpleNamespace(poll=lambda: 0, returncode=0)
 
         def capture_update(_session_id, _owner, values):
             statuses.append(values)
@@ -152,7 +168,7 @@ class VideoProcessingServiceTests(unittest.TestCase):
         manager = service.VideoProcessingManager()
         with (
             patch.object(service, "OUTPUT_DIR", output_root),
-            patch.object(service.subprocess, "run", side_effect=fake_run),
+            patch.object(service.subprocess, "Popen", side_effect=fake_popen),
             patch.object(service, "_update_session", side_effect=capture_update),
             patch.object(service, "_make_browser_compatible_video") as encode,
             patch.object(service, "_persist_vehicle_events", return_value=(6, {})) as persist_events,
@@ -178,7 +194,7 @@ class VideoProcessingServiceTests(unittest.TestCase):
 
         with (
             patch.object(service, "OUTPUT_DIR", output_root),
-            patch.object(service.subprocess, "run", return_value=SimpleNamespace(returncode=2)),
+            patch.object(service.subprocess, "Popen", return_value=SimpleNamespace(poll=lambda: 2, returncode=2)),
             patch.object(service, "_update_session", side_effect=lambda _s, _o, values: statuses.append(values)),
             patch.object(service, "_utc_now", return_value="fixed-time"),
             self.assertLogs(service.logger, level="ERROR"),
@@ -189,13 +205,40 @@ class VideoProcessingServiceTests(unittest.TestCase):
         self.assertIn("Video processing failed", statuses[-1]["error_message"])
         self.assertEqual(statuses[-1]["ended_at"], "fixed-time")
 
+    def test_run_job_publishes_stop_file_and_finishes_as_cancelled(self):
+        session_id = "session-cancelled"
+        input_path = self.root / "input.mp4"
+        input_path.touch()
+        output_root = self.root / "cancelled-jobs"
+        output_dir = output_root / session_id
+        statuses = []
+
+        def fake_popen(_command, **kwargs):
+            environment = kwargs["env"]
+            self.assertEqual(environment["TRAFFIC_STOP_FILE"], str(output_dir / "cancel.requested"))
+            Path(environment["TRAFFIC_STOP_FILE"]).touch()
+            return SimpleNamespace(poll=lambda: 0, returncode=0)
+
+        with (
+            patch.object(service, "OUTPUT_DIR", output_root),
+            patch.object(service.subprocess, "Popen", side_effect=fake_popen),
+            patch.object(service, "_update_session", side_effect=lambda _s, _o, values: statuses.append(values)),
+            patch.object(service, "_utc_now", return_value="fixed-time"),
+            patch.object(service, "_persist_vehicle_events") as persist_events,
+        ):
+            service.VideoProcessingManager()._run_job(session_id, "owner", input_path)
+        self.assertEqual([item["status"] for item in statuses], ["processing", "failed"])
+        self.assertEqual(statuses[-1]["error_message"], "Cancelled by user.")
+        self.assertTrue((output_dir / "cancelled").is_file())
+        persist_events.assert_not_called()
+
     def test_run_job_marks_session_failed_when_output_video_is_missing(self):
         statuses = []
         input_path = self.root / "input.mp4"
         input_path.touch()
         with (
             patch.object(service, "OUTPUT_DIR", self.root / "missing-output-jobs"),
-            patch.object(service.subprocess, "run", return_value=SimpleNamespace(returncode=0)),
+            patch.object(service.subprocess, "Popen", return_value=SimpleNamespace(poll=lambda: 0, returncode=0)),
             patch.object(service, "_update_session", side_effect=lambda _s, _o, values: statuses.append(values)),
             patch.object(service, "_utc_now", return_value="fixed-time"),
             self.assertLogs(service.logger, level="ERROR"),
@@ -212,13 +255,13 @@ class VideoProcessingServiceTests(unittest.TestCase):
         output_dir = output_root / session_id
         statuses = []
 
-        def fake_run(command, **kwargs):
+        def fake_popen(command, **kwargs):
             Path(kwargs["env"]["TRAFFIC_OUTPUT_PATH"]).write_bytes(b"video")
-            return SimpleNamespace(returncode=0)
+            return SimpleNamespace(poll=lambda: 0, returncode=0)
 
         with (
             patch.object(service, "OUTPUT_DIR", output_root),
-            patch.object(service.subprocess, "run", side_effect=fake_run),
+            patch.object(service.subprocess, "Popen", side_effect=fake_popen),
             patch.object(service, "_update_session", side_effect=lambda _s, _o, values: statuses.append(values)),
             patch.object(service, "_make_browser_compatible_video"),
             patch.object(service, "_persist_vehicle_events", side_effect=RuntimeError("database insert failed")),
@@ -507,11 +550,79 @@ class VideoProcessingServiceTests(unittest.TestCase):
         manager._executor = executor
         session_id = UUID(int=3)
         input_path = self.root / "input.mp4"
-        manager.submit(session_id, "owner", input_path)
+        with patch.object(service, "OUTPUT_DIR", self.root / "submitted-jobs"):
+            manager.submit(session_id, "owner", input_path)
         self.assertEqual(len(executor.submissions), 1)
         function, args = executor.submissions[0]
         self.assertEqual(function, manager._run_job)
         self.assertEqual(args, (str(session_id), "owner", input_path))
+
+    def test_manager_queue_snapshot_reports_position_and_scopes_job_details_to_owner(self):
+        manager = service.VideoProcessingManager()
+        manager._executor = FakeExecutor()
+        with patch.object(service, "OUTPUT_DIR", self.root / "queue-jobs"):
+            manager.submit(UUID(int=51), "owner-a", self.root / "a.mp4")
+            manager.submit(UUID(int=52), "owner-b", self.root / "b.mp4")
+            manager.submit(UUID(int=53), "owner-a", self.root / "c.mp4")
+            snapshot = manager.queue_snapshot("owner-a")
+        self.assertEqual(snapshot["queued_count"], 3)
+        self.assertEqual(snapshot["running_count"], 0)
+        self.assertEqual([item["queue_position"] for item in snapshot["jobs"]], [1, 3])
+        self.assertEqual([item["source_type"] for item in snapshot["jobs"]], ["video", "video"])
+
+    def test_manager_cancels_queued_video_immediately(self):
+        manager = service.VideoProcessingManager()
+        manager._executor = FakeExecutor()
+        session_id = UUID(int=61)
+        output_dir = self.root / "cancel-jobs"
+        with patch.object(service, "OUTPUT_DIR", output_dir):
+            manager.submit(session_id, "owner", self.root / "clip.mp4")
+            result = manager.cancel_video(session_id, "owner")
+            snapshot = manager.queue_snapshot("owner")
+        self.assertEqual(result, "cancelled")
+        self.assertTrue((output_dir / str(session_id) / "cancel.requested").is_file())
+        self.assertTrue((output_dir / str(session_id) / "cancelled").is_file())
+        self.assertEqual(snapshot["jobs"], [])
+
+    def test_manager_requests_graceful_cancel_for_running_video(self):
+        manager = service.VideoProcessingManager()
+        manager._executor = FakeExecutor()
+        session_id = UUID(int=62)
+        output_dir = self.root / "cancel-running-jobs"
+        with patch.object(service, "OUTPUT_DIR", output_dir):
+            manager.submit(session_id, "owner", self.root / "clip.mp4")
+            job = manager._video_jobs[str(session_id)]
+            job["future"] = FakeFuture(cancel_result=False, running=True)
+            job["status"] = "processing"
+            result = manager.cancel_video(session_id, "owner")
+            snapshot = manager.queue_snapshot("owner")
+        self.assertEqual(result, "cancellation_requested")
+        self.assertTrue((output_dir / str(session_id) / "cancel.requested").is_file())
+        self.assertEqual(snapshot["running_count"], 1)
+        self.assertTrue(snapshot["jobs"][0]["cancellation_requested"])
+        self.assertEqual(snapshot["jobs"][0]["queue_position"], 0)
+
+    def test_manager_rejects_video_cancel_during_finalization(self):
+        manager = service.VideoProcessingManager()
+        manager._executor = FakeExecutor()
+        session_id = UUID(int=63)
+        with patch.object(service, "OUTPUT_DIR", self.root / "finalizing-jobs"):
+            manager.submit(session_id, "owner", self.root / "clip.mp4")
+            manager._video_jobs[str(session_id)]["status"] = "finalizing"
+            self.assertEqual(manager.cancel_video(session_id, "owner"), "too_late")
+
+    def test_manager_queue_snapshot_includes_running_camera(self):
+        manager = service.VideoProcessingManager()
+        manager._executor = FakeExecutor()
+        camera_id = UUID(int=64)
+        session_id = UUID(int=65)
+        with patch.object(service, "OUTPUT_DIR", self.root / "camera-queue"):
+            manager.start_camera(session_id, "owner", camera_id, "0")
+            manager._active_camera_jobs[str(camera_id)]["status"] = "processing"
+            snapshot = manager.queue_snapshot("owner")
+        self.assertEqual(snapshot["running_count"], 1)
+        self.assertEqual(snapshot["jobs"][0]["source_type"], "camera")
+        self.assertEqual(snapshot["jobs"][0]["queue_position"], 0)
 
     def test_manager_camera_start_rejects_second_active_stream(self):
         manager = service.VideoProcessingManager()

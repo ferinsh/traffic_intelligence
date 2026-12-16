@@ -99,6 +99,69 @@ class ProcessingRouteUnitTests(unittest.TestCase):
         self.assertIn("vehicle_events_url", result)
         self.assertIn("congestion_url", result)
 
+    def test_session_response_exposes_cancelled_status_from_marker(self):
+        (self.output_root / str(SESSION_ID)).mkdir(parents=True)
+        (self.output_root / str(SESSION_ID) / "cancelled").touch()
+        result = processing._session_response(self.session(status="failed", error_message="Cancelled by user."))
+        self.assertEqual(result["status"], "cancelled")
+        self.assertNotIn("output_video_url", result)
+
+    def test_processing_queue_is_owner_scoped_through_manager(self):
+        manager = SimpleNamespace(queue_snapshot=lambda owner_id: {"owner": owner_id, "jobs": []})
+        with patch.object(processing, "video_processing_manager", manager):
+            result = processing.get_processing_queue(USER)
+        self.assertEqual(result, {"owner": USER.id, "jobs": []})
+
+    def test_cancel_video_requests_manager_cancel_for_owned_active_session(self):
+        manager = SimpleNamespace(cancel_video=lambda session_id, owner_id: "cancellation_requested")
+        with (
+            patch.object(processing, "_owned_session", return_value=self.session()),
+            patch.object(processing, "video_processing_manager", manager),
+        ):
+            result = processing.cancel_video_processing(SESSION_ID, USER)
+        self.assertEqual(result, {"session_id": str(SESSION_ID), "status": "cancellation_requested"})
+
+    def test_cancel_queued_video_marks_session_cancelled(self):
+        manager = SimpleNamespace(cancel_video=lambda session_id, owner_id: "cancelled")
+        with (
+            patch.object(processing, "_owned_session", return_value=self.session(status="pending")),
+            patch.object(processing, "video_processing_manager", manager),
+            patch.object(processing, "mark_processing_session_failed") as mark_failed,
+        ):
+            result = processing.cancel_video_processing(SESSION_ID, USER)
+        self.assertEqual(result["status"], "cancelled")
+        mark_failed.assert_called_once_with(SESSION_ID, USER.id, "Cancelled by user.")
+
+    def test_cancel_video_rejects_camera_sessions(self):
+        session_dir = self.output_root / str(SESSION_ID)
+        session_dir.mkdir()
+        (session_dir / "camera_session").touch()
+        with (
+            patch.object(processing, "_owned_session", return_value=self.session()),
+            self.assertRaises(HTTPException) as raised,
+        ):
+            processing.cancel_video_processing(SESSION_ID, USER)
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertIn("camera stop", raised.exception.detail)
+
+    def test_cancel_video_rejects_non_active_session(self):
+        with (
+            patch.object(processing, "_owned_session", return_value=self.session(status="completed")),
+            self.assertRaises(HTTPException) as raised,
+        ):
+            processing.cancel_video_processing(SESSION_ID, USER)
+        self.assertEqual(raised.exception.status_code, 409)
+
+    def test_cancel_video_reports_too_late(self):
+        manager = SimpleNamespace(cancel_video=lambda session_id, owner_id: "too_late")
+        with (
+            patch.object(processing, "_owned_session", return_value=self.session()),
+            patch.object(processing, "video_processing_manager", manager),
+            self.assertRaises(HTTPException) as raised,
+        ):
+            processing.cancel_video_processing(SESSION_ID, USER)
+        self.assertEqual(raised.exception.status_code, 409)
+
     def test_session_response_maps_camera_marker_to_camera_type(self):
         session_dir = self.output_root / str(SESSION_ID)
         session_dir.mkdir()

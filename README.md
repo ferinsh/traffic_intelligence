@@ -162,6 +162,21 @@ Supabase. One background worker runs video inference at a time. Uploaded files
 are limited to 2 GB and stored under `data/uploads/`; per-session outputs are
 stored under `data/output/jobs/`.
 
+The authenticated `GET /processing/queue` endpoint shows the current local
+worker queue. Job details are limited to the signed-in caller; positions and
+queue totals reflect the shared local worker. The dashboard refreshes this view
+while signed in. An
+uploaded-video job can be cancelled with
+`POST /processing/sessions/{session_id}/cancel`. A queued job is removed before
+it starts; a running job receives a stop-file signal that the existing counter
+checks between frames, then releases its video resources and records the
+session as cancelled. Cancellation is unavailable once final output saving has
+started. Camera streams continue to use their camera stop endpoint.
+
+Queue state is held in the FastAPI process and is not durable: it is visible
+while the backend is running, but jobs are not persisted for restart recovery
+or distributed across multiple backend instances.
+
 The existing OpenCV counter output is encoded as `mp4v`. Before a completed
 video is served, the backend uses the FFmpeg executable from
 `imageio-ffmpeg` to convert it to browser-compatible H.264. The conversion is
@@ -467,6 +482,8 @@ current schema unchanged.
 - History page for browsing prior sessions and reopening saved analytics.
 - Start/stop processing for one registered OpenCV-compatible camera source at
   a time, with session analytics saved when the stream stops.
+- Owner-scoped visibility into queued/running local jobs and graceful
+  cancellation for uploaded-video processing.
 
 ### Partially implemented
 
@@ -475,7 +492,9 @@ current schema unchanged.
   session in browser storage, refreshes access tokens before expiry, and signs
   the user out locally if Supabase rejects the refresh token.
 - **Processing manager:** video jobs run sequentially in a local in-process
-  worker. There is no durable job queue or API to cancel uploaded-video jobs.
+  worker. The API exposes active queue visibility and uploaded-video
+  cancellation, but jobs are not stored in a durable queue and do not survive a
+  backend restart.
 - **Multi-camera foundation:** users can register cameras and associate an
   uploaded-video session with one. Only one live camera stream can be processed
   at a time; simultaneous feeds are not supported.
@@ -489,7 +508,7 @@ current schema unchanged.
 
 ### Not implemented yet
 
-- Live dashboard updates or WebSocket communication.
+- WebSocket or push-based live updates (the dashboard currently polls).
 - Independent start/stop controls and health monitoring for cameras.
 - Simultaneous multi-camera feeds and camera-to-camera comparisons.
 - Cross-session comparisons and historical traffic reports.
@@ -508,7 +527,7 @@ Current development status:
 | 2 | Vehicle counting and traffic analytics | Completed |
 | 3 | Supabase PostgreSQL integration | Implemented for current workflows |
 | 4 | FastAPI backend | Initial endpoints implemented |
-| 5 | Processing manager | Partial: sequential local video and camera worker |
+| 5 | Processing manager | Partial: sequential local worker, queue visibility and graceful video cancellation |
 | 6 | React web dashboard | Initial dashboard implemented |
 | 7 | User authentication | Partial: Supabase login and protected API |
 | 8 | Live camera processing | Partial: start/stop, live analytics and snapshot preview |

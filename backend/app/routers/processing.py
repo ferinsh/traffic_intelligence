@@ -117,22 +117,59 @@ def stop_camera_processing(camera_id: UUID, user=Depends(get_current_user)):
     return {"session_id": session_id, "status": "stop_requested"}
 
 
+@router.get("/queue")
+def get_processing_queue(user=Depends(get_current_user)):
+    return video_processing_manager.queue_snapshot(str(user.id))
+
+
+@router.post("/sessions/{session_id}/cancel", status_code=status.HTTP_202_ACCEPTED)
+def cancel_video_processing(session_id: UUID, user=Depends(get_current_user)):
+    session = _owned_session(session_id, user)
+    camera_session_marker = OUTPUT_DIR / str(session_id) / "camera_session"
+    if camera_session_marker.is_file():
+        raise HTTPException(
+            status_code=409,
+            detail="Use the camera stop control to end a live camera session",
+        )
+    if session["status"] not in {"pending", "processing"}:
+        raise HTTPException(status_code=409, detail="This video session is no longer active")
+
+    cancel_result = video_processing_manager.cancel_video(session_id, str(user.id))
+    if cancel_result is None:
+        raise HTTPException(status_code=409, detail="This video is not in the local processing queue")
+    if cancel_result == "too_late":
+        raise HTTPException(
+            status_code=409,
+            detail="Video processing has finished and its results are being saved",
+        )
+    if cancel_result == "cancelled":
+        mark_processing_session_failed(session_id, str(user.id), "Cancelled by user.")
+    return {"session_id": str(session_id), "status": cancel_result}
+
+
 def _session_response(session):
     session_id = session["id"]
-    camera_output_marker = OUTPUT_DIR / str(session_id) / "camera_session"
+    session_output_dir = OUTPUT_DIR / str(session_id)
+    camera_output_marker = session_output_dir / "camera_session"
+    cancelled = session["status"] == "failed" and (session_output_dir / "cancelled").is_file()
+    response_status = "cancelled" if cancelled else session["status"]
     response = {
         "session_id": session_id,
         "camera_id": session.get("camera_id"),
         "source_type": (
             "camera" if camera_output_marker.is_file() else session["source_type"]
         ),
-        "status": session["status"],
+        "status": response_status,
+        "cancellation_requested": (
+            session["status"] in {"pending", "processing"}
+            and (session_output_dir / "cancel.requested").is_file()
+        ),
         "started_at": session.get("started_at"),
         "ended_at": session.get("ended_at"),
         "total_vehicles": session.get("total_vehicles", 0),
         "error": session.get("error_message"),
     }
-    if session["status"] == "completed":
+    if response_status == "completed":
         response["output_video_url"] = f"/processing/sessions/{session_id}/video"
         response["analytics_url"] = f"/processing/sessions/{session_id}/analytics"
         response["traffic_flow_url"] = f"/processing/jobs/{session_id}/traffic-flow"
