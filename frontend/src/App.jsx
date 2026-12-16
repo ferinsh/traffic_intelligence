@@ -322,6 +322,10 @@ function App() {
   const [comparisonSelection, setComparisonSelection] = useState([]);
   const [comparisonSessions, setComparisonSessions] = useState([]);
   const [isLoadingComparison, setIsLoadingComparison] = useState(false);
+  const [reportFilters, setReportFilters] = useState({ date_from: "", date_to: "", camera_id: "" });
+  const [historicalReport, setHistoricalReport] = useState(null);
+  const [isLoadingReport, setIsLoadingReport] = useState(false);
+  const [reportProgress, setReportProgress] = useState("");
   const [session, setSession] = useState(null);
   const [queueInfo, setQueueInfo] = useState({ jobs: [], queued_count: 0, running_count: 0 });
   const [analytics, setAnalytics] = useState({ vehicle_events: [], traffic_statistics: [] });
@@ -341,6 +345,7 @@ function App() {
   const fileInputRef = useRef(null);
   const historyRequestRef = useRef(0);
   const comparisonRequestRef = useRef(0);
+  const reportRequestRef = useRef(0);
   const authToken = auth?.access_token;
 
   useEffect(() => {
@@ -588,6 +593,7 @@ function App() {
     authGeneration += 1;
     historyRequestRef.current += 1;
     comparisonRequestRef.current += 1;
+    reportRequestRef.current += 1;
     persistAuth(null);
     setAuth(null);
     setView("overview");
@@ -597,6 +603,9 @@ function App() {
     setHistoryHasMore(false);
     setComparisonSelection([]);
     setComparisonSessions([]);
+    setHistoricalReport(null);
+    setReportProgress("");
+    setIsLoadingReport(false);
     setIsLoadingHistory(false);
     setSession(null);
     setQueueInfo({ jobs: [], queued_count: 0, running_count: 0 });
@@ -811,6 +820,113 @@ function App() {
     }
   }
 
+  async function generateHistoricalReport(event) {
+    event.preventDefault();
+    if (reportFilters.date_from && reportFilters.date_to
+      && reportFilters.date_from > reportFilters.date_to) {
+      setError("The start date must be on or before the end date.");
+      return;
+    }
+    const requestId = ++reportRequestRef.current;
+    setError("");
+    setHistoricalReport(null);
+    setIsLoadingReport(true);
+    setReportProgress("Finding completed sessions…");
+    try {
+      const sessions = [];
+      for (let offset = 0; ; offset += 100) {
+        const params = new URLSearchParams({ limit: "100", offset: String(offset), completed_only: "true" });
+        if (reportFilters.date_from) params.set("date_from", reportFilters.date_from);
+        if (reportFilters.date_to) params.set("date_to", reportFilters.date_to);
+        if (reportFilters.camera_id) params.set("camera_id", reportFilters.camera_id);
+        const page = await requestJson(`/processing/sessions?${params}`, { token: authToken });
+        if (requestId !== reportRequestRef.current) return;
+        sessions.push(...(page.sessions || []));
+        if (!page.has_more) break;
+      }
+
+      const totals = {
+        sessions: sessions.length,
+        vehicles: 0,
+        classes: { car: 0, motorcycle: 0, bus: 0, truck: 0 },
+        highSamples: 0,
+        congestionSamples: 0,
+        visibleVehicles: 0,
+      };
+      const daily = new Map();
+      for (let index = 0; index < sessions.length; index += 1) {
+        const item = sessions[index];
+        setReportProgress(`Reading analytics for session ${index + 1} of ${sessions.length}…`);
+        const data = await fetchCompleteAnalytics(item.session_id, authToken);
+        if (requestId !== reportRequestRef.current) return;
+        const startedAt = item.started_at ? new Date(item.started_at) : null;
+        const day = startedAt && !Number.isNaN(startedAt.getTime())
+          ? startedAt.toISOString().slice(0, 10)
+          : "unknown";
+        if (!daily.has(day)) {
+          daily.set(day, {
+            date: day, sessions: 0, vehicles: 0,
+            classes: { car: 0, motorcycle: 0, bus: 0, truck: 0 },
+            highSamples: 0, congestionSamples: 0, visibleVehicles: 0,
+          });
+        }
+        const dailyRow = daily.get(day);
+        dailyRow.sessions += 1;
+        totals.vehicles += Number(item.total_vehicles || 0);
+        dailyRow.vehicles += Number(item.total_vehicles || 0);
+        for (const row of data.vehicle_events) {
+          const type = row.vehicle_type;
+          if (type in totals.classes) {
+            totals.classes[type] += 1;
+            dailyRow.classes[type] += 1;
+          }
+        }
+        for (const row of data.traffic_statistics) {
+          if (row.congestion_level == null) continue;
+          totals.congestionSamples += 1;
+          dailyRow.congestionSamples += 1;
+          totals.visibleVehicles += Number(row.visible_vehicles || 0);
+          dailyRow.visibleVehicles += Number(row.visible_vehicles || 0);
+          if (row.congestion_level === "High") {
+            totals.highSamples += 1;
+            dailyRow.highSamples += 1;
+          }
+        }
+      }
+      setHistoricalReport({
+        filters: { ...reportFilters },
+        totals,
+        daily: [...daily.values()].sort((a, b) => a.date.localeCompare(b.date)),
+      });
+      setReportProgress("");
+    } catch (err) {
+      if (requestId === reportRequestRef.current) {
+        setError(err.message || "Could not generate the historical report");
+        setReportProgress("");
+      }
+    } finally {
+      if (requestId === reportRequestRef.current) setIsLoadingReport(false);
+    }
+  }
+
+  function downloadHistoricalReport() {
+    if (!historicalReport) return;
+    const columns = ["date_utc", "sessions", "vehicle_crossings", "cars", "motorcycles", "buses", "trucks", "high_congestion_samples", "congestion_samples", "high_congestion_share_percent", "average_visible_vehicles"];
+    const rows = historicalReport.daily.map((item) => [
+      item.date, item.sessions, item.vehicles, item.classes.car, item.classes.motorcycle,
+      item.classes.bus, item.classes.truck, item.highSamples, item.congestionSamples,
+      item.congestionSamples ? ((item.highSamples / item.congestionSamples) * 100).toFixed(1) : "0.0",
+      item.congestionSamples ? (item.visibleVehicles / item.congestionSamples).toFixed(1) : "0.0",
+    ]);
+    const csv = [columns, ...rows].map((row) => row.map((value) => `"${String(value).replaceAll("\"", "\"\"")}"`).join(",")).join("\r\n");
+    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "traffic-historical-report.csv";
+    anchor.click();
+    URL.revokeObjectURL(url);
+  }
+
   if (!auth) return <Login onLogin={handleLogin} />;
 
   const recentEvents = analytics.vehicle_events.slice(-8).reverse();
@@ -852,6 +968,7 @@ function App() {
           <button className={`nav-item ${view === "overview" ? "active" : ""}`} onClick={() => setView("overview")}><Icon name="grid" /><span>Overview</span></button>
           <button className={`nav-item ${view === "history" ? "active" : ""}`} onClick={() => setView("history")}><Icon name="clock" /><span>History</span></button>
           <button className={`nav-item ${view === "compare" ? "active" : ""}`} onClick={() => setView("compare")}><Icon name="chart" /><span>Compare</span></button>
+          <button className={`nav-item ${view === "reports" ? "active" : ""}`} onClick={() => setView("reports")}><Icon name="file" /><span>Reports</span></button>
           <button className={`nav-item ${view === "cameras" ? "active" : ""}`} onClick={() => setView("cameras")}><Icon name="camera" /><span>Cameras</span><span className="nav-count">{cameras.length}</span></button>
         </nav>
         <div className="sidebar-bottom">
@@ -861,7 +978,7 @@ function App() {
       </aside>
 
       <main className="main-area">
-        <header className="topbar"><div className="breadcrumb"><span>Traffic Intelligence</span><span className="crumb-sep">/</span><b>{view === "overview" ? "Overview" : view === "cameras" ? "Cameras" : view === "compare" ? "Compare sessions" : "History"}</b></div><div className="topbar-right"><span className="local-indicator"><i /> LOCAL INSTANCE</span><button className="mobile-logout icon-button" onClick={handleLogout} title="Sign out"><Icon name="logout" /></button></div></header>
+        <header className="topbar"><div className="breadcrumb"><span>Traffic Intelligence</span><span className="crumb-sep">/</span><b>{view === "overview" ? "Overview" : view === "cameras" ? "Cameras" : view === "compare" ? "Compare sessions" : view === "reports" ? "Historical reports" : "History"}</b></div><div className="topbar-right"><span className="local-indicator"><i /> LOCAL INSTANCE</span><button className="mobile-logout icon-button" onClick={handleLogout} title="Sign out"><Icon name="logout" /></button></div></header>
 
         <div className="page-content">
           {error && <div className="alert alert-error"><span>{error}</span><button className="icon-button" onClick={() => setError("")} aria-label="Dismiss"><Icon name="close" size={16} /></button></div>}
@@ -950,6 +1067,30 @@ function App() {
                     <Icon name="plus" size={17} /> Add your first camera
                   </button>
                 </div>
+              )}
+            </>
+          ) : view === "reports" ? (
+            <>
+              <section className="page-heading"><div><div className="eyebrow"><span className="eyebrow-dot" /> HISTORICAL ANALYTICS</div><h1>Traffic reports</h1><p>Summarize completed traffic analyses over a date range and optional camera.</p></div>{historicalReport && <button className="button button-quiet" onClick={downloadHistoricalReport}><Icon name="download" size={15} /> Export CSV</button>}</section>
+              <form className="panel report-filter-panel" onSubmit={generateHistoricalReport}>
+                <label className="report-field"><span>From date <small>UTC</small></span><input type="date" value={reportFilters.date_from} onChange={(e) => { setReportFilters((current) => ({ ...current, date_from: e.target.value })); setHistoricalReport(null); }} /></label>
+                <label className="report-field"><span>To date <small>UTC</small></span><input type="date" value={reportFilters.date_to} onChange={(e) => { setReportFilters((current) => ({ ...current, date_to: e.target.value })); setHistoricalReport(null); }} /></label>
+                <label className="report-field report-camera-field"><span>Camera</span><select value={reportFilters.camera_id} onChange={(e) => { setReportFilters((current) => ({ ...current, camera_id: e.target.value })); setHistoricalReport(null); }}><option value="">All cameras and uploaded videos</option>{cameras.map((camera) => <option key={camera.id} value={camera.id}>{camera.name}</option>)}</select></label>
+                <button className="button button-primary report-generate-button" disabled={isLoadingReport}>{isLoadingReport ? "Building report…" : "Generate report"}</button>
+                {reportProgress && <p className="report-progress" role="status">{reportProgress}</p>}
+              </form>
+              {!historicalReport && !isLoadingReport && <section className="panel comparison-empty"><b>Build a historical report</b><p>Choose an optional UTC date range and camera, then generate a report from completed sessions.</p></section>}
+              {historicalReport && (
+                <>
+                  <section className="stats-grid report-stats-grid">
+                    <StatCard icon="file" label="Completed sessions" value={historicalReport.totals.sessions.toLocaleString()} note="Matching filters" tone="blue" />
+                    <StatCard icon="car" label="Vehicle crossings" value={historicalReport.totals.vehicles.toLocaleString()} note="Unique counted crossings" tone="mint" />
+                    <StatCard icon="chart" label="High congestion" value={`${historicalReport.totals.congestionSamples ? ((historicalReport.totals.highSamples / historicalReport.totals.congestionSamples) * 100).toFixed(1) : "0.0"}%`} note={`${historicalReport.totals.highSamples.toLocaleString()} of ${historicalReport.totals.congestionSamples.toLocaleString()} samples`} tone="rose" />
+                    <StatCard icon="camera" label="Average visible vehicles" value={historicalReport.totals.congestionSamples ? (historicalReport.totals.visibleVehicles / historicalReport.totals.congestionSamples).toFixed(1) : "0.0"} note="Across congestion samples" tone="sand" />
+                  </section>
+                  <section className="panel report-panel"><div className="history-heading"><div><div className="eyebrow">VEHICLE MIX</div><h2>Vehicle crossings by class</h2></div></div><div className="report-class-grid">{[["Cars", "car", "mint"], ["Motorcycles", "motorcycle", "blue"], ["Buses", "bus", "sand"], ["Trucks", "truck", "rose"]].map(([label, type, tone]) => <div className="report-class-card" key={type}><span className={`stat-icon ${tone}`}><Icon name="car" size={17} /></span><small>{label}</small><b>{historicalReport.totals.classes[type].toLocaleString()}</b></div>)}</div></section>
+                  <section className="panel report-panel report-daily-panel"><div className="history-heading"><div><div className="eyebrow">DAILY BREAKDOWN · UTC</div><h2>Traffic by day</h2></div><span>{historicalReport.daily.length} days</span></div>{historicalReport.daily.length ? <div className="comparison-table-wrap"><table className="comparison-table report-daily-table"><thead><tr><th>Date (UTC)</th><th>Sessions</th><th>Crossings</th><th>Cars</th><th>Motorcycles</th><th>Buses</th><th>Trucks</th><th>High congestion</th><th>Avg. visible</th></tr></thead><tbody>{historicalReport.daily.map((item) => <tr key={item.date}><th>{item.date}</th><td>{item.sessions.toLocaleString()}</td><td>{item.vehicles.toLocaleString()}</td><td>{item.classes.car.toLocaleString()}</td><td>{item.classes.motorcycle.toLocaleString()}</td><td>{item.classes.bus.toLocaleString()}</td><td>{item.classes.truck.toLocaleString()}</td><td>{item.congestionSamples ? `${((item.highSamples / item.congestionSamples) * 100).toFixed(1)}%` : "—"}<small>{item.highSamples} / {item.congestionSamples} samples</small></td><td>{item.congestionSamples ? (item.visibleVehicles / item.congestionSamples).toFixed(1) : "—"}</td></tr>)}</tbody></table></div> : <div className="history-empty report-no-data"><b>No matching completed sessions</b><p>Adjust the date range or camera filter and generate the report again.</p></div>}</section>
+                </>
               )}
             </>
           ) : view === "compare" ? (

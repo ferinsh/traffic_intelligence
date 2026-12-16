@@ -1,6 +1,7 @@
 from pathlib import Path
 import json
 import logging
+from datetime import date, datetime, time, timezone
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -273,20 +274,35 @@ def get_processing_job(session_id: UUID, user=Depends(get_current_user)):
 def list_processing_sessions(
     limit: int = Query(default=25, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    date_from: date | None = None,
+    date_to: date | None = None,
+    camera_id: UUID | None = None,
+    completed_only: bool = False,
     user=Depends(get_current_user),
 ):
     """Return a page of processing sessions owned by the authenticated user."""
-    response = (
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(status_code=400, detail="date_from must be on or before date_to")
+
+    query = (
         supabase.table("processing_sessions")
         .select(
             "id, camera_id, source_type, started_at, ended_at, status, "
             "total_vehicles, error_message"
         )
         .eq("owner_id", str(user.id))
-        .order("started_at", desc=True)
-        .range(offset, offset + limit)
-        .execute()
     )
+    if completed_only:
+        query = query.eq("status", "completed")
+    if camera_id:
+        query = query.eq("camera_id", str(camera_id))
+    if date_from:
+        start = datetime.combine(date_from, time.min, tzinfo=timezone.utc).isoformat()
+        query = query.gte("started_at", start)
+    if date_to:
+        end = datetime.combine(date_to, time.max, tzinfo=timezone.utc).isoformat()
+        query = query.lte("started_at", end)
+    response = query.order("started_at", desc=True).range(offset, offset + limit).execute()
     rows = response.data or []
     sessions = [_session_response(row) for row in rows[:limit]]
     return {

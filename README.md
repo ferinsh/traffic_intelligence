@@ -240,8 +240,10 @@ sessions can then use the existing protected video and CSV download actions.
 
 The dashboard is in `frontend/` and uses the authenticated FastAPI endpoints
 for login, camera management, video submission, status polling, analytics and
-output downloads. Overview, History and Cameras pages provide the current
-dashboard navigation. History lists the signed-in user's past sessions and
+output downloads. Overview, History, Compare, Reports and Cameras pages provide
+the current dashboard navigation. Reports filter completed sessions by UTC
+date range and optional camera, aggregate crossings and congestion by day, and
+can be downloaded as CSV. History lists the signed-in user's past sessions and
 reopens their saved analytics. The Cameras page can configure a stream source
 and start or stop one live camera stream. The Vite development server proxies
 `/api` to the backend on `127.0.0.1:8000`.
@@ -482,6 +484,8 @@ current schema unchanged.
 - History page for browsing prior sessions and reopening saved analytics.
 - Cross-session comparison for up to four completed sessions, including
   vehicle-class counts, congestion summaries and overlaid traffic-flow trends.
+- Date-range and camera-filtered historical traffic reports with daily
+  summaries and CSV export.
 - Start/stop processing for one registered OpenCV-compatible camera source at
   a time, with session analytics saved when the stream stops.
 - Owner-scoped visibility into queued/running local jobs and graceful
@@ -504,16 +508,16 @@ current schema unchanged.
   stopped, and live counts, crossing events and recent congestion samples are
   shown in the dashboard. The annotated preview refreshes at up to about four
   frames per second; the full video and analytics are finalized after stopping.
-- **Analytics:** session history supports comparing up to four completed
-  sessions. There are no saved report exports, date-range filters or
-  location-level historical traffic reports yet.
+- **Analytics:** comparisons and date/camera-filtered daily reports are
+  available. Reports currently summarize session analytics; scheduled reports
+  and location-level aggregation are not available.
 
 ### Not implemented yet
 
 - WebSocket or push-based live updates (the dashboard currently polls).
 - Independent start/stop controls and health monitoring for cameras.
 - Simultaneous multi-camera feeds and camera-to-camera comparisons.
-- Saved historical traffic reports and date/location-based comparisons.
+- Scheduled reports and location-level historical aggregation.
 - Durable/scalable processing workers and deployment/containerisation.
 - Traffic speed estimation, which remains outside the project scope.
 
@@ -536,7 +540,8 @@ Current development status:
 | 9 | Multi-camera support | Partial: camera CRUD, one live stream at a time |
 | 10 | Cross-session history browsing | Implemented: owner-scoped API and dashboard page |
 | 11 | Cross-session comparison | Implemented: up to four sessions with traffic and congestion summaries |
-| 12 | Integration, testing and deployment | In progress |
+| 12 | Historical traffic reports | Implemented: date/camera filters, daily summaries and CSV export |
+| 13 | Integration, testing and deployment | In progress |
 
 ---
 

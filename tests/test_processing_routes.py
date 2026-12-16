@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 import asyncio
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -32,7 +33,7 @@ class FakeQuery:
         self.calls = []
 
     def __getattr__(self, name):
-        if name in {"select", "eq", "order", "range", "limit", "in_"}:
+        if name in {"select", "eq", "gte", "lte", "order", "range", "limit", "in_"}:
             def record(*args, **kwargs):
                 self.calls.append((name, args, kwargs))
                 return self
@@ -210,6 +211,36 @@ class ProcessingRouteUnitTests(unittest.TestCase):
             result = processing.list_processing_sessions(limit=25, offset=0, user=USER)
         self.assertEqual(result["sessions"], [])
         self.assertFalse(result["has_more"])
+
+    def test_list_sessions_applies_date_camera_and_completed_filters(self):
+        fake = FakeSupabase({"processing_sessions": []})
+        camera_id = UUID(int=22)
+        with patch.object(processing, "supabase", fake):
+            result = processing.list_processing_sessions(
+                limit=25,
+                offset=0,
+                date_from=date(2026, 5, 1),
+                date_to=date(2026, 5, 31),
+                camera_id=camera_id,
+                completed_only=True,
+                user=USER,
+            )
+        self.assertEqual(result["sessions"], [])
+        _, query = fake.queries[0]
+        self.assertIn(("eq", ("owner_id", USER.id), {}), query.calls)
+        self.assertIn(("eq", ("camera_id", str(camera_id)), {}), query.calls)
+        self.assertIn(("eq", ("status", "completed"), {}), query.calls)
+        self.assertIn(("gte", ("started_at", "2026-05-01T00:00:00+00:00"), {}), query.calls)
+        self.assertIn(("lte", ("started_at", "2026-05-31T23:59:59.999999+00:00"), {}), query.calls)
+
+    def test_list_sessions_rejects_reversed_date_range(self):
+        with self.assertRaises(HTTPException) as raised:
+            processing.list_processing_sessions(
+                date_from=date(2026, 6, 2),
+                date_to=date(2026, 6, 1),
+                user=USER,
+            )
+        self.assertEqual(raised.exception.status_code, 400)
 
     def test_analytics_rejects_incomplete_session(self):
         with patch.object(processing, "_owned_session", return_value=self.session()):
