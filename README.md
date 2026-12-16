@@ -4,7 +4,10 @@ An AI-powered Traffic Intelligence Platform designed to detect, track, count and
 
 The project combines computer vision, machine learning, backend development, database management and frontend development to create a scalable traffic monitoring and analytics application.
 
-The long-term goal is to build a platform capable of monitoring multiple traffic cameras, analysing traffic conditions and presenting actionable insights through an interactive web dashboard.
+The current application runs locally on Windows and supports uploaded videos,
+one live camera stream at a time, authenticated analytics, history, comparisons
+and CSV reports. Multi-camera processing and deployment to a hosted environment
+remain future work.
 
 ---
 
@@ -256,12 +259,210 @@ npm.cmd --prefix frontend run dev
 ```
 
 Open the local address printed by Vite (normally `http://127.0.0.1:5173`).
-For a deployed frontend, set `VITE_API_BASE_URL` to the backend URL and
-configure FastAPI CORS for that frontend origin. The dashboard stores the
-Supabase access and refresh tokens in browser local storage, so a page reload
-restores the session. It refreshes the access token about one minute before
-expiry, retries a protected request once after a `401`, and clears the saved
-session if renewal fails. Signing out clears the locally stored tokens.
+The local Vite proxy avoids cross-origin requests. A separately hosted
+frontend currently needs a same-origin reverse proxy or CORS middleware added
+to FastAPI before setting `VITE_API_BASE_URL` to another origin. The dashboard
+stores Supabase access and refresh tokens in browser local storage, so a page
+reload restores the session. It refreshes access tokens before expiry, retries
+a protected request once after a `401`, and clears the saved session if renewal
+fails. Signing out clears the locally stored tokens.
+
+## Local Setup and Run (Windows)
+
+This guide runs the API and dashboard on one Windows development machine. The
+backend and its video-processing subprocess use the same project `.venv`.
+
+### Prerequisites
+
+- Windows 10 or 11 with PowerShell.
+- Python 3.14 and the Python launcher (`py`). The pinned project environment
+  uses Python 3.14.
+- A recent NVIDIA driver for GPU inference. The project pins PyTorch with the
+  CUDA 13.2 runtime; a separate CUDA Toolkit installation is not normally
+  required for that wheel. PyTorch's Windows wheels include Python 3.14 support
+  for this build ([official installation guide](https://pytorch.org/get-started/locally/)).
+- Node.js 20.19+ or 22.12+ and npm for the Vite 8 dashboard ([Vite requirements](https://v8.vite.dev/guide/)).
+- A Supabase project with PostgreSQL and email/password authentication enabled.
+- Network access for initial package and model downloads. The first analysis
+  may download YOLO26m and SegFormer weights.
+
+The CV code uses `torch.cuda.is_available()` and falls back to CPU if CUDA is
+unavailable; processing on CPU will be much slower. The application does not
+estimate vehicle speed.
+
+### 1. Get the project and create the environment
+
+Open PowerShell, clone the repository, and enter its root directory:
+
+```powershell
+git clone <repository-url>
+cd Traffic_Intelligence
+```
+
+Create and activate the one project virtual environment, then install the
+pinned requirements. The extra PyTorch index supplies the CUDA 13.2 wheels
+listed in `requirements.txt`:
+
+```powershell
+py -3.14 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install --extra-index-url https://download.pytorch.org/whl/cu132 -r requirements.txt
+```
+
+If PowerShell blocks activation, skip activation and use
+`.\.venv\Scripts\python.exe` in place of `python` in the commands below.
+Check the installed GPU runtime:
+
+```powershell
+python -c "import torch; print('CUDA available:', torch.cuda.is_available()); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU fallback')"
+```
+
+### 2. Create and configure Supabase
+
+1. Create a Supabase project and enable the Email provider under **Authentication → Providers**.
+2. Open **SQL Editor**. For a new, empty project, run
+   `backend/sql/000_initial_schema.sql`, then run
+   `backend/sql/001_processing_session_ownership.sql`.
+   The first script creates the camera, session, event and statistics tables;
+   the second adds owner-scoped policies and ownership fields. If your project
+   already has these tables and you previously ran migration `001`, do not
+   recreate the database; keep the existing schema.
+3. In **Authentication → Users**, create a user for local login. This app has
+   no sign-up screen or registration endpoint. If email confirmation is
+   enabled, confirm the account before logging in.
+4. From **Project Settings → API**, copy the Project URL, the server-side
+   Secret key (or legacy `service_role` key), and the Publishable key (or
+   legacy `anon` key).
+5. From the repository root, make the ignored local environment file and edit
+   it with those values:
+
+   ```powershell
+   Copy-Item env_example.txt .env
+   ```
+
+   Set `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, and
+   `SUPABASE_PUBLISHABLE_KEY` in `.env`. Keep the Secret key only on the
+   backend. Never commit `.env` or put the Secret key in frontend variables.
+   `HF_TOKEN` is optional; it can reduce Hugging Face download rate limits.
+
+The backend uses the Supabase Secret key for server-side database operations
+and checks user ownership on protected routes. Supabase Auth issues the user's
+access and refresh tokens. For existing databases, only apply migrations that
+have not already been run.
+
+### 3. Model weights and inputs
+
+The counter loads `yolo26m.pt` through Ultralytics and loads
+`nvidia/segformer-b2-finetuned-ade-512-512` from Hugging Face. Ultralytics can
+download YOLO26 weights on first use ([YOLO26 documentation](https://docs.ultralytics.com/models/yolo26));
+the project `.gitignore` excludes `.pt` files, so model weights are not stored
+in Git. Hugging Face weights are cached locally after download. When using the
+backend, an optional `HF_TOKEN` in the root `.env` is inherited by the counter
+process. Allow the first analysis time to download and initialize the models.
+
+Uploaded videos are stored locally under `data/uploads/`; each session's
+processed video and CSV files are written under `data/output/jobs/`. These
+folders are ignored by Git. No video storage bucket is configured in Supabase.
+For a camera, add an OpenCV-readable RTSP/HTTP stream URL or webcam index such
+as `0` in the dashboard's Cameras page. The backend machine must be able to
+reach the stream.
+
+### 4. Start the FastAPI backend
+
+Open a PowerShell window at the repository root and run:
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --reload --host 127.0.0.1 --port 8000
+```
+
+Keep this window running. Visit `http://127.0.0.1:8000/` for the basic health
+response and `http://127.0.0.1:8000/docs` for the interactive API docs. The
+counter is not a separate server: the backend launches
+`src/tracking/automatic_vehicle_counter.py` in a subprocess, using the same
+`.venv` Python interpreter, when a video or camera job starts. It loads its CV
+models for that job; FastAPI itself does not load the models.
+
+### 5. Start the React dashboard
+
+Open a second PowerShell window at the repository root:
+
+```powershell
+npm.cmd --prefix frontend install
+npm.cmd --prefix frontend run dev
+```
+
+Open the Vite address shown in the terminal, normally
+`http://127.0.0.1:5173`. Vite proxies `/api` requests to the local FastAPI
+server. Log in with the Supabase user created above. Use **Overview** to upload
+a video, **Cameras** to configure a stream, **History** to reopen completed
+sessions, **Compare** to compare completed sessions, and **Reports** to build a
+date/camera-filtered CSV report.
+
+Use separate terminal windows for the backend and frontend. Stop each with
+`Ctrl+C`. A development backend restart marks interrupted pending/processing
+sessions as failed; its local job queue is not durable.
+
+### Optional: run the counter without the web app
+
+The default standalone input is `data/videos/traffic.mp4`, and the default
+outputs are written to `data/output/`. Create the input directory, copy a
+traffic video there, then run:
+
+```powershell
+New-Item -ItemType Directory -Force data/videos | Out-Null
+Copy-Item C:\path\to\traffic.mp4 data/videos/traffic.mp4
+.\.venv\Scripts\python.exe src/tracking/automatic_vehicle_counter.py
+```
+
+This direct command exercises the CV pipeline only; it does not create a
+Supabase session or display results in the dashboard. The normal app flow is
+to upload the video through Overview or start a configured camera stream. The
+standalone script does not load `.env`; if Hugging Face requires a token for a
+direct run, set `HF_TOKEN` in that PowerShell process first.
+
+### Common setup issues
+
+- **CUDA unavailable:** check the NVIDIA driver and the installed CUDA-enabled
+  PyTorch wheel. The code falls back to CPU, but analysis will be slower.
+- **Hugging Face rate-limit warning:** set an optional `HF_TOKEN` in `.env` and
+  restart the backend before starting a job.
+- **`No road detected`:** use footage with a clearly visible road region. The
+  automatic line placement depends on SegFormer identifying the road.
+- **Login or database errors:** check all three Supabase values in the root
+  `.env`, verify the Auth user, and confirm the SQL scripts were applied in
+  order.
+- **Dashboard cannot reach the API:** start the backend on port 8000 and keep
+  Vite's `/api` proxy enabled by running the frontend from this project.
+- **Processed video is missing:** wait for the job to reach `completed`; output
+  video and CSV files remain on the backend machine.
+
+### Portfolio screenshot checklist
+
+Capture real application screens with sample data. Avoid exposing access
+tokens, refresh tokens, Supabase keys, personal email addresses, or private
+camera stream URLs/IP addresses.
+
+1. **Overview:** the dashboard with traffic charts, vehicle counts and recent
+   crossing events after an analysis.
+2. **Processed video:** the annotated video showing vehicle boxes, tracking IDs
+   and the counting line, alongside the completed status.
+3. **Live camera:** the annotated live preview and changing analytics while a
+   stream is active (use a safe/local source and hide its URL).
+4. **Camera management:** camera cards showing configured names and online or
+   offline status, without revealing source URLs.
+5. **Job queue:** queued/running jobs with queue positions and cancellation
+   status, if you can stage more than one job.
+6. **Session history:** multiple completed sessions with timestamps and counts.
+7. **Session comparison:** selected sessions, the vehicle/congestion summary
+   table, and overlaid traffic-flow chart.
+8. **Historical report:** chosen date/camera filters, summary cards and daily
+   breakdown; include the exported CSV only if it contains no private data.
+9. **API docs:** FastAPI `/docs` showing the authentication and processing
+   endpoints, with no live tokens or secrets in request examples.
+
+For a polished portfolio, include one concise system-architecture diagram and
+a short demo recording in addition to screenshots.
 
 ### Running the automated tests
 
@@ -330,53 +531,63 @@ Used for persistent storage of:
 
 ---
 
-## 4. Target System Architecture
+## 4. Current System Architecture
 
-The long-term architecture separates the computer vision engine, backend API,
-database and frontend. The current implementation supports uploaded-video jobs
-and one live camera stream through a local background worker. Dedicated workers
-and WebSocket updates shown below are planned, not implemented.
+The React dashboard calls FastAPI through Vite's local `/api` proxy. FastAPI
+uses Supabase Auth for login/token validation and Supabase PostgreSQL for
+owner-scoped cameras, sessions and analytics. Uploaded input, processed video
+and CSV artifacts remain on the backend machine.
 
-```text
-                  REACT FRONTEND
-                        |
-                  FASTAPI BACKEND
-                        |
-          +-------------+-------------+
-          |             |             |
-       AUTH API     CAMERA API    ANALYTICS API
-          |             |             |
-          +-------------+-------------+
-                        |
-                  SUPABASE
-                 POSTGRESQL
-                        |
-               PROCESSING MANAGER
-                        |
-          +-------------+-------------+
-          |             |             |
-       CAMERA 1      CAMERA 2      CAMERA 3
-          |             |             |
-          +-------------+-------------+
-                        |
-               COMPUTER VISION ENGINE
-                        |
-                YOLO + SEGFORMER
-                        |
-                    BYTETRACK
-                        |
-                TRAFFIC ANALYTICS
-                        |
-                 DATABASE UPDATES
-                        |
-                   WEBSOCKETS
-                        |
-                  REACT DASHBOARD
+```mermaid
+flowchart TD
+    Browser[React dashboard in browser] -->|Vite /api proxy| API[FastAPI]
+    API -->|login and token validation| Auth[Supabase Auth]
+    API -->|server-side database queries| DB[(Supabase PostgreSQL)]
+    Browser -->|video upload| API
+    API --> Uploads[(data/uploads)]
+    API --> Queue[Single-worker local job manager]
+    Uploads --> Queue
+    Camera[Configured camera or webcam source] --> Queue
+    Queue -->|launches with sys.executable| Counter[Counter subprocess in project .venv]
+    Counter --> Segment[SegFormer B2 road segmentation]
+    Segment --> PCA[PCA counting-line placement]
+    PCA --> Detect[YOLO26m vehicle detections]
+    Detect --> Track[ByteTrack vehicle tracking]
+    Track --> Analytics[Crossings, flow and congestion]
+    Analytics --> Artifacts[(Per-session MP4 and CSV files)]
+    Artifacts --> API
+    API -->|persist events and traffic statistics| DB
+    Browser -->|poll status and analytics; request protected video| API
 ```
 
-The computer vision engine will operate independently of FastAPI.
+The manager runs one processing job at a time to share the GPU safely. The
+counter loads its models in a separate process, so the FastAPI process does not
+hold a second model copy. For uploaded video, the API saves the input locally,
+starts the counter subprocess, persists its event/statistics CSV data to
+Supabase, and keeps the processed MP4/CSVs in that session's output directory.
+The dashboard polls FastAPI for job status and analytics; it does not use
+WebSockets. Live camera previews are JPEG snapshots served by FastAPI while
+the camera job is active. The local queue and video files are not durable or
+shared between backend instances.
 
-Dedicated processing workers will handle video analysis, allowing the backend to manage requests without being blocked by computationally intensive video processing.
+### Processing pipeline
+
+1. The user uploads a video or starts a configured camera from the dashboard.
+2. FastAPI verifies the Supabase user, creates an owned processing session,
+   and queues one worker job.
+3. The counter subprocess opens the video source, uses SegFormer B2 to find the
+   road, then uses PCA to orient and place the counting line automatically.
+4. YOLO26m detects cars, motorcycles, buses and trucks; ByteTrack maintains
+   identities across frames.
+5. A tracked vehicle is counted once when it crosses the line. The pipeline
+   writes the annotated video, crossing-event CSV, per-minute flow CSV and
+   per-second congestion CSV. Congestion uses visible vehicle density; no
+   vehicle speed is estimated.
+6. FastAPI converts completed video to browser-compatible H.264, stores event
+   and traffic-statistic rows in Supabase, and serves protected output files
+   from local disk.
+7. The dashboard renders status, live camera snapshots, analytics, history,
+   cross-session comparisons and filtered historical reports.
 
 ---
 
@@ -547,56 +758,45 @@ Current development status:
 
 ## 8. Project Structure
 
-The intended project structure will evolve towards:
+The current repository is organized as follows:
 
 ```text
 Traffic_Intelligence/
-│
-├── backend/
-│   ├── app/
-│   │   ├── api/
-│   │   ├── core/
-│   │   ├── database/
-│   │   ├── models/
-│   │   ├── schemas/
-│   │   ├── services/
-│   │   └── main.py
-│   │
-│   └── requirements.txt
-│
-├── frontend/
-│   ├── src/
-│   │   ├── components/
-│   │   ├── pages/
-│   │   ├── hooks/
-│   │   ├── services/
-│   │   └── App.jsx
-│   │
-│   └── package.json
-│
-├── src/
-│   ├── detection/
-│   ├── tracking/
-│   ├── segmentation/
-│   ├── analytics/
-│   └── processing/
-│
-├── models/
-│
-├── data/
-│   ├── videos/
-│   └── output/
-│
-├── .env
-├── .gitignore
-├── README.md
-└── requirements.txt
+|-- backend/
+|   |-- app/
+|   |   |-- routers/              # Authentication, camera and processing APIs
+|   |   |-- services/             # Processing manager and persistence
+|   |   |-- auth.py
+|   |   |-- models.py
+|   |   |-- supabase_client.py
+|   |   `-- main.py
+|   `-- sql/                       # Supabase schema and migrations
+|-- frontend/
+|   |-- src/
+|   |   |-- App.jsx
+|   |   |-- main.jsx
+|   |   `-- styles.css
+|   |-- package.json
+|   `-- vite.config.js
+|-- src/
+|   |-- detection/
+|   |-- segmentation/
+|   `-- tracking/
+|       `-- automatic_vehicle_counter.py
+|-- data/
+|   |-- uploads/                   # Ignored local uploaded videos
+|   |-- output/jobs/               # Ignored per-session artifacts
+|   `-- videos/                    # Optional standalone input
+|-- tests/                         # Python unittest suite
+|-- .venv/                         # Local project Python environment
+|-- .env                           # Local secrets; do not commit
+|-- env_example.txt
+|-- requirements.txt
+`-- README.md
 ```
 
-This is the target structure. The existing project will be refactored into it incrementally rather than recreated from scratch.
-
----
-
+Model weights and video/output files are ignored by Git and need to be
+available on the machine that runs the application.
 ## 9. Development Environment
 
 Current development environment:
@@ -607,7 +807,8 @@ Current development environment:
 | Programming Language | Python |
 | Python Environment | Project-specific `.venv` |
 | GPU | NVIDIA GeForce RTX 5070 12GB |
-| CUDA Toolkit | 13.5 |
+| Local CUDA Toolkit | 13.5 |
+| Pinned PyTorch runtime | CUDA 13.2 wheel (`torch==2.14.1+cu132`) |
 | Deep Learning Framework | PyTorch with CUDA support |
 | IDE | Visual Studio Code / compatible editor |
 
@@ -629,8 +830,8 @@ Potential future enhancements include:
 - Better handling of curved roads and intersections.
 - Camera-specific congestion threshold calibration.
 - Traffic queue-length estimation.
-- Historical traffic comparisons.
 - Traffic pattern analysis.
+- Scheduled reports and location-level historical aggregation.
 - Scalable processing workers.
 - Automated camera health monitoring.
 

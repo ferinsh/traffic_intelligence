@@ -1,3 +1,5 @@
 SUPABASE_URL=supabase_url
 SUPABASE_SECRET_KEY=secret_key
 SUPABASE_PUBLISHABLE_KEY=publishable_key
+# Optional: improves authenticated Hugging Face model downloads/rate limits.
+HF_TOKEN=
