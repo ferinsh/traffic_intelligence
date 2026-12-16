@@ -110,6 +110,21 @@ async function requestJson(path, options) {
   return (await request(path, options)).json();
 }
 
+async function fetchCompleteAnalytics(sessionId, token) {
+  const result = { vehicle_events: [], traffic_statistics: [] };
+  const limit = 1000;
+  for (let offset = 0; ; offset += limit) {
+    const page = await requestJson(
+      `/processing/sessions/${sessionId}/analytics?limit=${limit}&offset=${offset}`,
+      { token },
+    );
+    result.vehicle_events.push(...(page.vehicle_events || []));
+    result.traffic_statistics.push(...(page.traffic_statistics || []));
+    if ((page.vehicle_events || []).length < limit && (page.traffic_statistics || []).length < limit) break;
+  }
+  return result;
+}
+
 function Icon({ name, size = 19 }) {
   const shared = {
     width: size,
@@ -243,6 +258,34 @@ function LineChart({ values, color, fill, suffix = "", emptyText = "No samples y
   );
 }
 
+function ComparisonChart({ series }) {
+  const colors = ["#378b72", "#c78149", "#557da8", "#bd6d60"];
+  const allValues = series.flatMap((item) => item.values);
+  if (!allValues.length) return <div className="chart-empty">No traffic flow samples are available for these sessions.</div>;
+  const maxTime = Math.max(1, ...allValues.map((item) => item.time));
+  const maxValue = Math.max(1, ...allValues.map((item) => item.value));
+  const formatTime = (seconds) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
+  return (
+    <div className="chart-wrap comparison-chart-wrap">
+      <div className="chart-topline"><span>Vehicles per minute</span><span>Elapsed video time</span></div>
+      <svg className="line-chart" viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label="Traffic flow comparison across selected sessions">
+        {[18, 40, 62, 84].map((y) => <line key={y} x1="4" x2="96" y1={y} y2={y} className="chart-gridline" />)}
+        {series.map((item, seriesIndex) => {
+          const points = item.values.map((point) => ({
+            ...point,
+            x: 5 + (point.time / maxTime) * 90,
+            y: 82 - (point.value / maxValue) * 66,
+          }));
+          const line = points.map((point) => `${point.x},${point.y}`).join(" ");
+          return <g key={item.session.session_id}><polyline points={line} fill="none" stroke={colors[seriesIndex % colors.length]} strokeWidth="1.7" vectorEffect="non-scaling-stroke" />{points.map((point, index) => <circle key={`${point.time}-${index}`} cx={point.x} cy={point.y} r="1.2" fill={colors[seriesIndex % colors.length]} vectorEffect="non-scaling-stroke" />)}</g>;
+        })}
+      </svg>
+      <div className="chart-axis"><span>0:00</span><span>{formatTime(maxTime)}</span></div>
+      <div className="comparison-legend">{series.map((item, index) => <span key={item.session.session_id}><i style={{ background: colors[index % colors.length] }} />{item.session.source_type === "camera" ? "Camera" : "Video"} · {String(item.session.session_id).slice(0, 8)}</span>)}</div>
+    </div>
+  );
+}
+
 function StatusPill({ status }) {
   return <span className={`status-pill status-${String(status || "offline").toLowerCase()}`}><i />{status || "offline"}</span>;
 }
@@ -276,6 +319,9 @@ function App() {
   const [historyOffset, setHistoryOffset] = useState(0);
   const [historyHasMore, setHistoryHasMore] = useState(false);
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
+  const [comparisonSelection, setComparisonSelection] = useState([]);
+  const [comparisonSessions, setComparisonSessions] = useState([]);
+  const [isLoadingComparison, setIsLoadingComparison] = useState(false);
   const [session, setSession] = useState(null);
   const [queueInfo, setQueueInfo] = useState({ jobs: [], queued_count: 0, running_count: 0 });
   const [analytics, setAnalytics] = useState({ vehicle_events: [], traffic_statistics: [] });
@@ -294,6 +340,7 @@ function App() {
   const [toast, setToast] = useState("");
   const fileInputRef = useRef(null);
   const historyRequestRef = useRef(0);
+  const comparisonRequestRef = useRef(0);
   const authToken = auth?.access_token;
 
   useEffect(() => {
@@ -540,6 +587,7 @@ function App() {
   function handleLogout() {
     authGeneration += 1;
     historyRequestRef.current += 1;
+    comparisonRequestRef.current += 1;
     persistAuth(null);
     setAuth(null);
     setView("overview");
@@ -547,6 +595,8 @@ function App() {
     setHistorySessions([]);
     setHistoryOffset(0);
     setHistoryHasMore(false);
+    setComparisonSelection([]);
+    setComparisonSessions([]);
     setIsLoadingHistory(false);
     setSession(null);
     setQueueInfo({ jobs: [], queued_count: 0, running_count: 0 });
@@ -729,9 +779,69 @@ function App() {
     }
   }
 
+  function toggleComparisonSession(sessionId) {
+    setComparisonSelection((current) => {
+      if (current.includes(sessionId)) return current.filter((id) => id !== sessionId);
+      if (current.length >= 4) {
+        setToast("Compare up to four sessions at a time.");
+        return current;
+      }
+      return [...current, sessionId];
+    });
+  }
+
+  async function compareSelectedSessions() {
+    const selected = historySessions.filter((item) => comparisonSelection.includes(item.session_id));
+    if (selected.length < 2 || selected.some((item) => item.status !== "completed")) return;
+    const requestId = ++comparisonRequestRef.current;
+    setIsLoadingComparison(true);
+    setError("");
+    try {
+      const results = await Promise.all(selected.map(async (item) => ({
+        session: item,
+        analytics: await fetchCompleteAnalytics(item.session_id, authToken),
+      })));
+      if (requestId !== comparisonRequestRef.current) return;
+      setComparisonSessions(results);
+      setView("compare");
+    } catch (err) {
+      if (requestId === comparisonRequestRef.current) setError(err.message || "Could not load the selected session analytics");
+    } finally {
+      if (requestId === comparisonRequestRef.current) setIsLoadingComparison(false);
+    }
+  }
+
   if (!auth) return <Login onLogin={handleLogin} />;
 
   const recentEvents = analytics.vehicle_events.slice(-8).reverse();
+  const comparisonSummaries = comparisonSessions.map(({ session: comparedSession, analytics: comparedAnalytics }) => {
+    const counts = { car: 0, motorcycle: 0, bus: 0, truck: 0 };
+    comparedAnalytics.vehicle_events.forEach((event) => {
+      if (event.vehicle_type in counts) counts[event.vehicle_type] += 1;
+    });
+    const congestion = comparedAnalytics.traffic_statistics.filter((row) => row.congestion_level != null);
+    const highSamples = congestion.filter((row) => row.congestion_level === "High").length;
+    const averageVisible = congestion.length
+      ? congestion.reduce((total, row) => total + Number(row.visible_vehicles || 0), 0) / congestion.length
+      : 0;
+    return {
+      session: comparedSession,
+      counts,
+      total: comparedSession.total_vehicles ?? comparedAnalytics.vehicle_events.length,
+      highSamples,
+      congestionSamples: congestion.length,
+      highRate: congestion.length ? (highSamples / congestion.length) * 100 : 0,
+      averageVisible,
+      flow: comparedAnalytics.traffic_statistics
+        .filter((row) => row.congestion_level == null)
+        .sort((a, b) => a.video_time_seconds - b.video_time_seconds)
+        .map((row) => ({
+          time: Number(row.video_time_seconds || 0),
+          value: Number(row.cars || 0) + Number(row.motorcycles || 0)
+            + Number(row.buses || 0) + Number(row.trucks || 0),
+        })),
+    };
+  });
 
   return (
     <div className="app-shell">
@@ -741,6 +851,7 @@ function App() {
         <nav className="side-nav" aria-label="Main navigation">
           <button className={`nav-item ${view === "overview" ? "active" : ""}`} onClick={() => setView("overview")}><Icon name="grid" /><span>Overview</span></button>
           <button className={`nav-item ${view === "history" ? "active" : ""}`} onClick={() => setView("history")}><Icon name="clock" /><span>History</span></button>
+          <button className={`nav-item ${view === "compare" ? "active" : ""}`} onClick={() => setView("compare")}><Icon name="chart" /><span>Compare</span></button>
           <button className={`nav-item ${view === "cameras" ? "active" : ""}`} onClick={() => setView("cameras")}><Icon name="camera" /><span>Cameras</span><span className="nav-count">{cameras.length}</span></button>
         </nav>
         <div className="sidebar-bottom">
@@ -750,7 +861,7 @@ function App() {
       </aside>
 
       <main className="main-area">
-        <header className="topbar"><div className="breadcrumb"><span>Traffic Intelligence</span><span className="crumb-sep">/</span><b>{view === "overview" ? "Overview" : view === "cameras" ? "Cameras" : "History"}</b></div><div className="topbar-right"><span className="local-indicator"><i /> LOCAL INSTANCE</span><button className="mobile-logout icon-button" onClick={handleLogout} title="Sign out"><Icon name="logout" /></button></div></header>
+        <header className="topbar"><div className="breadcrumb"><span>Traffic Intelligence</span><span className="crumb-sep">/</span><b>{view === "overview" ? "Overview" : view === "cameras" ? "Cameras" : view === "compare" ? "Compare sessions" : "History"}</b></div><div className="topbar-right"><span className="local-indicator"><i /> LOCAL INSTANCE</span><button className="mobile-logout icon-button" onClick={handleLogout} title="Sign out"><Icon name="logout" /></button></div></header>
 
         <div className="page-content">
           {error && <div className="alert alert-error"><span>{error}</span><button className="icon-button" onClick={() => setError("")} aria-label="Dismiss"><Icon name="close" size={16} /></button></div>}
@@ -841,13 +952,38 @@ function App() {
                 </div>
               )}
             </>
+          ) : view === "compare" ? (
+            <>
+              <section className="page-heading">
+                <div><div className="eyebrow"><span className="eyebrow-dot" /> HISTORICAL ANALYTICS</div><h1>Compare sessions</h1><p>Compare traffic volumes, vehicle mix, congestion, and flow trends across completed analyses.</p></div>
+                <button className="button button-quiet" onClick={() => setView("history")}>Back to history</button>
+              </section>
+              {comparisonSummaries.length < 2 ? (
+                <section className="panel comparison-empty"><b>No sessions selected</b><p>Choose at least two completed sessions from History to build a comparison.</p><button className="button button-primary" onClick={() => setView("history")}>Choose sessions</button></section>
+              ) : (
+                <>
+                  <section className="panel comparison-panel">
+                    <div className="history-heading"><div><div className="eyebrow">SESSION METRICS</div><h2>Traffic and congestion summary</h2></div><span>{comparisonSummaries.length} sessions</span></div>
+                    <div className="comparison-table-wrap"><table className="comparison-table"><thead><tr><th>Metric</th>{comparisonSummaries.map((item) => <th key={item.session.session_id}>{item.session.source_type === "camera" ? "Camera" : "Video"}<small>{formatDateTime(item.session.started_at)}</small><small>Session {String(item.session.session_id).slice(0, 8)}</small></th>)}</tr></thead><tbody>
+                      <tr><th>Total vehicle crossings</th>{comparisonSummaries.map((item) => <td key={item.session.session_id}>{item.total.toLocaleString()}</td>)}</tr>
+                      <tr><th>Cars</th>{comparisonSummaries.map((item) => <td key={item.session.session_id}>{item.counts.car.toLocaleString()}</td>)}</tr>
+                      <tr><th>Motorcycles</th>{comparisonSummaries.map((item) => <td key={item.session.session_id}>{item.counts.motorcycle.toLocaleString()}</td>)}</tr>
+                      <tr><th>Buses</th>{comparisonSummaries.map((item) => <td key={item.session.session_id}>{item.counts.bus.toLocaleString()}</td>)}</tr>
+                      <tr><th>Trucks</th>{comparisonSummaries.map((item) => <td key={item.session.session_id}>{item.counts.truck.toLocaleString()}</td>)}</tr>
+                      <tr><th>High congestion samples</th>{comparisonSummaries.map((item) => <td key={item.session.session_id}>{item.highSamples.toLocaleString()} <small>of {item.congestionSamples.toLocaleString()}</small></td>)}</tr>
+                      <tr><th>High congestion share</th>{comparisonSummaries.map((item) => <td key={item.session.session_id}>{item.highRate.toFixed(1)}%</td>)}</tr>
+                      <tr><th>Average visible vehicles</th>{comparisonSummaries.map((item) => <td key={item.session.session_id}>{item.averageVisible.toFixed(1)}</td>)}</tr>
+                    </tbody></table></div>
+                  </section>
+                  <section className="panel comparison-panel comparison-flow-panel"><div className="panel-heading"><div><div className="eyebrow">TRAFFIC FLOW</div><h2>Vehicles per minute over video time</h2></div></div><ComparisonChart series={comparisonSummaries.map((item) => ({ session: item.session, values: item.flow }))} /></section>
+                </>
+              )}
+            </>
           ) : (
             <>
               <section className="page-heading">
-                <div><div className="eyebrow"><span className="eyebrow-dot" /> PAST ANALYSES</div><h1>Session history</h1><p>Browse previous video and camera analyses, then reopen their saved results.</p></div>
-                <button className="button button-quiet" disabled={isLoadingHistory} onClick={() => loadHistory().catch((err) => setError(err.message))}>
-                  {isLoadingHistory ? "Refreshing…" : "Refresh history"}
-                </button>
+                <div><div className="eyebrow"><span className="eyebrow-dot" /> PAST ANALYSES</div><h1>Session history</h1><p>Select completed sessions to compare their traffic metrics.</p></div>
+                <div className="history-toolbar"><button className="button button-primary" disabled={comparisonSelection.length < 2 || isLoadingComparison} onClick={compareSelectedSessions}>{isLoadingComparison ? "Loading comparison…" : `Compare selected (${comparisonSelection.length})`}</button><button className="button button-quiet" disabled={isLoadingHistory} onClick={() => loadHistory().catch((err) => setError(err.message))}>{isLoadingHistory ? "Refreshing…" : "Refresh history"}</button></div>
               </section>
               <section className="panel history-panel" aria-label="Processing session history">
                 <div className="history-heading"><div><div className="eyebrow">PROCESSING SESSIONS</div><h2>Your recent analyses</h2></div><span>{historySessions.length} loaded</span></div>
@@ -859,6 +995,7 @@ function App() {
                   <div className="history-list">
                     {historySessions.map((item) => (
                       <article className="history-row" key={item.session_id}>
+                        <input className="comparison-checkbox" type="checkbox" aria-label={`Select session ${String(item.session_id).slice(0, 8)} for comparison`} checked={comparisonSelection.includes(item.session_id)} disabled={item.status !== "completed" || (comparisonSelection.length >= 4 && !comparisonSelection.includes(item.session_id))} onChange={() => toggleComparisonSession(item.session_id)} />
                         <div className="history-session-icon"><Icon name={item.source_type === "camera" ? "camera" : "file"} size={17} /></div>
                         <div className="history-session-main">
                           <b>{item.source_type === "camera" ? "Camera session" : "Uploaded video"}</b>

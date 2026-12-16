@@ -480,6 +480,8 @@ current schema unchanged.
 - React dashboard for login, camera management, video uploads, session status,
   charts, vehicle events, output downloads and processed-video playback.
 - History page for browsing prior sessions and reopening saved analytics.
+- Cross-session comparison for up to four completed sessions, including
+  vehicle-class counts, congestion summaries and overlaid traffic-flow trends.
 - Start/stop processing for one registered OpenCV-compatible camera source at
   a time, with session analytics saved when the stream stops.
 - Owner-scoped visibility into queued/running local jobs and graceful
@@ -502,16 +504,16 @@ current schema unchanged.
   stopped, and live counts, crossing events and recent congestion samples are
   shown in the dashboard. The annotated preview refreshes at up to about four
   frames per second; the full video and analytics are finalized after stopping.
-- **Analytics:** the dashboard charts one selected session at a time. Session
-  history is available, but there are no cross-session comparison charts or
-  historical traffic reports yet.
+- **Analytics:** session history supports comparing up to four completed
+  sessions. There are no saved report exports, date-range filters or
+  location-level historical traffic reports yet.
 
 ### Not implemented yet
 
 - WebSocket or push-based live updates (the dashboard currently polls).
 - Independent start/stop controls and health monitoring for cameras.
 - Simultaneous multi-camera feeds and camera-to-camera comparisons.
-- Cross-session comparisons and historical traffic reports.
+- Saved historical traffic reports and date/location-based comparisons.
 - Durable/scalable processing workers and deployment/containerisation.
 - Traffic speed estimation, which remains outside the project scope.
 
@@ -533,7 +535,7 @@ Current development status:
 | 8 | Live camera processing | Partial: start/stop, live analytics and snapshot preview |
 | 9 | Multi-camera support | Partial: camera CRUD, one live stream at a time |
 | 10 | Cross-session history browsing | Implemented: owner-scoped API and dashboard page |
-| 11 | Cross-session comparison | Planned |
+| 11 | Cross-session comparison | Implemented: up to four sessions with traffic and congestion summaries |
 | 12 | Integration, testing and deployment | In progress |
 
 ---
