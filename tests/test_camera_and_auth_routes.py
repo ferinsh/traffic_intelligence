@@ -142,7 +142,13 @@ class CameraRouteTests(unittest.TestCase):
 
 class AuthenticationRouteTests(unittest.TestCase):
     def test_login_returns_bearer_token_and_user_identity(self):
-        session = SimpleNamespace(access_token="token-abc")
+        session = SimpleNamespace(
+            access_token="token-abc",
+            refresh_token="refresh-abc",
+            token_type="bearer",
+            expires_in=3600,
+            expires_at=1900000000,
+        )
         response = SimpleNamespace(session=session, user=USER)
         auth_client = SimpleNamespace(
             auth=SimpleNamespace(sign_in_with_password=lambda payload: response)
@@ -150,8 +156,57 @@ class AuthenticationRouteTests(unittest.TestCase):
         with patch.object(auth, "auth_client", auth_client):
             result = auth.login(auth.LoginRequest(email="owner@example.com", password="pw"))
         self.assertEqual(result["access_token"], "token-abc")
+        self.assertEqual(result["refresh_token"], "refresh-abc")
         self.assertEqual(result["token_type"], "bearer")
+        self.assertEqual(result["expires_in"], 3600)
+        self.assertEqual(result["expires_at"], 1900000000)
         self.assertEqual(result["user"], {"id": USER.id, "email": USER.email})
+
+    def test_refresh_returns_rotated_session_tokens(self):
+        session = SimpleNamespace(
+            access_token="new-access",
+            refresh_token="new-refresh",
+            token_type="bearer",
+            expires_in=3600,
+            expires_at=1900003600,
+        )
+        response = SimpleNamespace(session=session, user=USER)
+        client = SimpleNamespace(
+            auth=SimpleNamespace(refresh_session=lambda token: response)
+        )
+        with patch.object(auth, "auth_client", client):
+            result = auth.refresh_session(auth.RefreshRequest(refresh_token="old-refresh"))
+        self.assertEqual(result["access_token"], "new-access")
+        self.assertEqual(result["refresh_token"], "new-refresh")
+        self.assertEqual(result["expires_at"], 1900003600)
+
+    def test_refresh_maps_invalid_refresh_token_to_401(self):
+        client = SimpleNamespace(
+            auth=SimpleNamespace(
+                refresh_session=lambda token: (_ for _ in ()).throw(RuntimeError("expired"))
+            )
+        )
+        with patch.object(auth, "auth_client", client):
+            with self.assertRaises(HTTPException) as raised:
+                auth.refresh_session(auth.RefreshRequest(refresh_token="invalid"))
+        self.assertEqual(raised.exception.status_code, 401)
+
+    def test_refresh_request_rejects_empty_token(self):
+        with self.assertRaises(ValidationError):
+            auth.RefreshRequest(refresh_token="")
+
+    def test_session_payload_derives_expiry_when_supabase_omits_absolute_time(self):
+        session = SimpleNamespace(
+            access_token="access",
+            refresh_token="refresh",
+            token_type="bearer",
+            expires_in=3600,
+            expires_at=None,
+        )
+        response = SimpleNamespace(session=session, user=USER)
+        with patch.object(auth.time, "time", return_value=1000):
+            result = auth._session_payload(response)
+        self.assertEqual(result["expires_at"], 4600)
 
     def test_login_converts_provider_error_to_401(self):
         auth_client = SimpleNamespace(

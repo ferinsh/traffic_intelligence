@@ -117,6 +117,37 @@ class ProcessingRouteUnitTests(unittest.TestCase):
         with patch.object(processing, "get_owned_processing_session", return_value=expected):
             self.assertIs(processing._owned_session(SESSION_ID, USER), expected)
 
+    def test_list_sessions_scopes_to_owner_orders_newest_and_fetches_extra_row(self):
+        rows = [
+            self.session(status="completed", id=str(UUID(int=i)))
+            for i in range(4, 1, -1)
+        ]
+        fake = FakeSupabase({"processing_sessions": rows})
+        with patch.object(processing, "supabase", fake):
+            result = processing.list_processing_sessions(limit=2, offset=3, user=USER)
+        self.assertEqual(len(result["sessions"]), 2)
+        self.assertTrue(result["has_more"])
+        self.assertEqual(result["offset"], 3)
+        self.assertEqual(result["limit"], 2)
+        _, query = fake.queries[0]
+        self.assertIn(("eq", ("owner_id", USER.id), {}), query.calls)
+        self.assertIn(("order", ("started_at",), {"desc": True}), query.calls)
+        self.assertIn(("range", (3, 5), {}), query.calls)
+
+    def test_list_sessions_reports_no_more_pages_for_short_page(self):
+        fake = FakeSupabase({"processing_sessions": [self.session(status="failed")]})
+        with patch.object(processing, "supabase", fake):
+            result = processing.list_processing_sessions(limit=25, offset=0, user=USER)
+        self.assertEqual(result["sessions"][0]["status"], "failed")
+        self.assertFalse(result["has_more"])
+
+    def test_list_sessions_handles_empty_database_result(self):
+        fake = FakeSupabase({"processing_sessions": None})
+        with patch.object(processing, "supabase", fake):
+            result = processing.list_processing_sessions(limit=25, offset=0, user=USER)
+        self.assertEqual(result["sessions"], [])
+        self.assertFalse(result["has_more"])
+
     def test_analytics_rejects_incomplete_session(self):
         with patch.object(processing, "_owned_session", return_value=self.session()):
             with self.assertRaises(HTTPException) as raised:

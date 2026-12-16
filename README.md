@@ -210,13 +210,20 @@ uploaded video belongs to one of the user's registered cameras. Uploaded files
 and processed camera output remain on the backend machine in this local-
 development stage; Supabase Storage is a later step.
 
+`GET /processing/sessions?limit=25&offset=0` returns the authenticated user's
+sessions, newest first, with pagination metadata. The dashboard's History page
+can load more sessions and reopen a session's saved analytics. Completed
+sessions can then use the existing protected video and CSV download actions.
+
 ### 2.10 React Dashboard
 
 The dashboard is in `frontend/` and uses the authenticated FastAPI endpoints
 for login, camera management, video submission, status polling, analytics and
-output downloads. The Cameras page can configure a stream source and start or
-stop one live camera stream. The Vite development server proxies `/api` to the
-backend on `127.0.0.1:8000`.
+output downloads. Overview, History and Cameras pages provide the current
+dashboard navigation. History lists the signed-in user's past sessions and
+reopens their saved analytics. The Cameras page can configure a stream source
+and start or stop one live camera stream. The Vite development server proxies
+`/api` to the backend on `127.0.0.1:8000`.
 
 From the project root, install the frontend packages and start the dashboard:
 
@@ -227,8 +234,11 @@ npm.cmd --prefix frontend run dev
 
 Open the local address printed by Vite (normally `http://127.0.0.1:5173`).
 For a deployed frontend, set `VITE_API_BASE_URL` to the backend URL and
-configure FastAPI CORS for that frontend origin. The access token remains in
-browser memory and is cleared when the page reloads or the user signs out.
+configure FastAPI CORS for that frontend origin. The dashboard stores the
+Supabase access and refresh tokens in browser local storage, so a page reload
+restores the session. It refreshes the access token shortly before expiry and
+retries a protected request once after an authentication failure. Signing out
+clears the locally stored tokens.
 
 ### Running the automated tests
 
@@ -444,17 +454,19 @@ current schema unchanged.
 - One background worker that runs the existing automatic counter without
   loading its CV models into the FastAPI process.
 - Persistence of vehicle events and traffic statistics to Supabase.
+- Owner-scoped, paginated processing-session history, ordered newest first.
 - Per-session analytics retrieval and processed-video/CSV downloads.
 - React dashboard for login, camera management, video uploads, session status,
   charts, vehicle events, output downloads and processed-video playback.
+- History page for browsing prior sessions and reopening saved analytics.
 - Start/stop processing for one registered OpenCV-compatible camera source at
   a time, with session analytics saved when the stream stops.
 
 ### Partially implemented
 
 - **Authentication:** login and protected endpoints use Supabase Auth. Account
-  registration is not exposed in this application, and the dashboard keeps the
-  access token only in memory.
+  registration is not exposed in this application. The dashboard persists the
+  session in browser storage and refreshes expiring access tokens.
 - **Processing manager:** video jobs run sequentially in a local in-process
   worker. There is no durable job queue or API to cancel uploaded-video jobs.
 - **Multi-camera foundation:** users can register cameras and associate an
@@ -464,16 +476,16 @@ current schema unchanged.
   stopped, and live counts, crossing events and recent congestion samples are
   shown in the dashboard. The annotated preview refreshes at up to about four
   frames per second; the full video and analytics are finalized after stopping.
-- **Analytics:** the dashboard charts one completed session at a time. There
-  is no cross-session history or comparison view. Cross-session history and
-  comparisons are the next planned dashboard milestone.
+- **Analytics:** the dashboard charts one selected session at a time. Session
+  history is available, but there are no cross-session comparison charts or
+  historical traffic reports yet.
 
 ### Not implemented yet
 
 - Live dashboard updates or WebSocket communication.
 - Independent start/stop controls and health monitoring for cameras.
 - Simultaneous multi-camera feeds and camera-to-camera comparisons.
-- Cross-session historical traffic reports.
+- Cross-session comparisons and historical traffic reports.
 - Durable/scalable processing workers and deployment/containerisation.
 - Traffic speed estimation, which remains outside the project scope.
 
@@ -494,8 +506,9 @@ Current development status:
 | 7 | User authentication | Partial: Supabase login and protected API |
 | 8 | Live camera processing | Partial: start/stop, live analytics and snapshot preview |
 | 9 | Multi-camera support | Partial: camera CRUD, one live stream at a time |
-| 10 | Cross-session history and comparison | Planned |
-| 11 | Integration, testing and deployment | In progress |
+| 10 | Cross-session history browsing | Implemented: owner-scoped API and dashboard page |
+| 11 | Cross-session comparison | Planned |
+| 12 | Integration, testing and deployment | In progress |
 
 ---
 

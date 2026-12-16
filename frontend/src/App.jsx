@@ -3,6 +3,74 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || "/api").replace(/\/$/, "");
 const VIDEO_LIMIT = 2 * 1024 * 1024 * 1024;
 const SUPPORTED_VIDEO_TYPES = ".mp4,.avi,.mov,.mkv";
+const AUTH_STORAGE_KEY = "traffic-intelligence-auth";
+const AUTH_CHANGE_EVENT = "traffic-intelligence-auth-change";
+let authGeneration = 0;
+let refreshInFlight = null;
+
+function readPersistedAuth() {
+  try {
+    const saved = window.localStorage.getItem(AUTH_STORAGE_KEY);
+    if (!saved) return null;
+    const auth = JSON.parse(saved);
+    return auth?.access_token && auth?.refresh_token && auth?.user ? auth : null;
+  } catch {
+    return null;
+  }
+}
+
+function persistAuth(auth) {
+  try {
+    if (auth) window.localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(auth));
+    else window.localStorage.removeItem(AUTH_STORAGE_KEY);
+  } catch {
+    // Keep the current in-memory session usable if browser storage is unavailable.
+  }
+}
+
+function publishAuth(auth) {
+  window.dispatchEvent(new CustomEvent(AUTH_CHANGE_EVENT, { detail: auth }));
+}
+
+async function refreshStoredSession(refreshToken) {
+  const generation = authGeneration;
+  if (!refreshInFlight
+    || refreshInFlight.refreshToken !== refreshToken
+    || refreshInFlight.generation !== generation) {
+    const operation = (async () => {
+      const response = await fetch(`${API_BASE}/auth/refresh`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: refreshToken }),
+      });
+      let body = {};
+      try {
+        body = await response.json();
+      } catch {
+        // A malformed response is handled as a failed refresh below.
+      }
+      if (!response.ok) throw new Error(body.detail || "Session refresh failed");
+      if (generation !== authGeneration) throw new Error("Authentication changed during refresh");
+      persistAuth(body);
+      publishAuth(body);
+      return body;
+    })();
+    refreshInFlight = { refreshToken, generation, promise: operation };
+  }
+
+  const pending = refreshInFlight;
+  try {
+    return await pending.promise;
+  } catch (error) {
+    if (generation === authGeneration) {
+      persistAuth(null);
+      publishAuth(null);
+    }
+    throw error;
+  } finally {
+    if (refreshInFlight === pending) refreshInFlight = null;
+  }
+}
 
 async function request(path, { token, ...options } = {}) {
   const headers = new Headers(options.headers || {});
@@ -11,7 +79,19 @@ async function request(path, { token, ...options } = {}) {
     headers.set("Content-Type", "application/json");
   }
 
-  const response = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  let response = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  if (response.status === 401 && !path.startsWith("/auth/")) {
+    const savedAuth = readPersistedAuth();
+    if (savedAuth?.refresh_token) {
+      try {
+        const renewed = await refreshStoredSession(savedAuth.refresh_token);
+        headers.set("Authorization", `Bearer ${renewed.access_token}`);
+        response = await fetch(`${API_BASE}${path}`, { ...options, headers });
+      } catch {
+        throw new Error("Your session expired. Please sign in again.");
+      }
+    }
+  }
   if (!response.ok) {
     let message = `Request failed (${response.status})`;
     try {
@@ -189,9 +269,13 @@ function CameraForm({ camera, onClose, onSave, busy }) {
 }
 
 function App() {
-  const [auth, setAuth] = useState(null);
+  const [auth, setAuth] = useState(readPersistedAuth);
   const [view, setView] = useState("overview");
   const [cameras, setCameras] = useState([]);
+  const [historySessions, setHistorySessions] = useState([]);
+  const [historyOffset, setHistoryOffset] = useState(0);
+  const [historyHasMore, setHistoryHasMore] = useState(false);
+  const [isLoadingHistory, setIsLoadingHistory] = useState(false);
   const [session, setSession] = useState(null);
   const [analytics, setAnalytics] = useState({ vehicle_events: [], traffic_statistics: [] });
   const [liveProgress, setLiveProgress] = useState(null);
@@ -208,12 +292,59 @@ function App() {
   const [error, setError] = useState("");
   const [toast, setToast] = useState("");
   const fileInputRef = useRef(null);
+  const historyRequestRef = useRef(0);
   const authToken = auth?.access_token;
+
+  useEffect(() => {
+    const handleAuthChange = (event) => setAuth(event.detail);
+    const handleStorageChange = (event) => {
+      if (event.key !== AUTH_STORAGE_KEY) return;
+      authGeneration += 1;
+      setAuth(readPersistedAuth());
+    };
+    window.addEventListener(AUTH_CHANGE_EVENT, handleAuthChange);
+    window.addEventListener("storage", handleStorageChange);
+    return () => {
+      window.removeEventListener(AUTH_CHANGE_EVENT, handleAuthChange);
+      window.removeEventListener("storage", handleStorageChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!auth?.refresh_token || !auth?.expires_at) return undefined;
+    const expirationTime = Number(auth.expires_at) * 1000;
+    if (!Number.isFinite(expirationTime)) return undefined;
+
+    const delay = Math.max(0, expirationTime - Date.now() - 60_000);
+    const timer = window.setTimeout(() => {
+      refreshStoredSession(auth.refresh_token).catch(() => {});
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [auth?.refresh_token, auth?.expires_at]);
 
   const loadCameras = useCallback(async () => {
     const data = await requestJson("/cameras/", { token: authToken });
     setCameras(data.cameras || []);
     setSelectedCameraId((current) => current || data.cameras?.[0]?.id || "");
+  }, [authToken]);
+
+  const loadHistory = useCallback(async (offset = 0, append = false) => {
+    const requestId = ++historyRequestRef.current;
+    setIsLoadingHistory(true);
+    try {
+      const data = await requestJson(
+        `/processing/sessions?limit=25&offset=${offset}`,
+        { token: authToken },
+      );
+      const rows = data.sessions || [];
+      if (requestId === historyRequestRef.current) {
+        setHistorySessions((current) => append ? [...current, ...rows] : rows);
+        setHistoryOffset(offset + rows.length);
+        setHistoryHasMore(Boolean(data.has_more));
+      }
+    } finally {
+      if (requestId === historyRequestRef.current) setIsLoadingHistory(false);
+    }
   }, [authToken]);
 
   const loadAnalytics = useCallback(async (sessionId) => {
@@ -252,6 +383,11 @@ function App() {
     if (!authToken) return;
     loadCameras().catch((err) => setError(err.message));
   }, [authToken, loadCameras]);
+
+  useEffect(() => {
+    if (!authToken || view !== "history") return;
+    loadHistory().catch((err) => setError(err.message));
+  }, [authToken, view, loadHistory]);
 
   useEffect(() => () => {
     if (videoObjectUrl) URL.revokeObjectURL(videoObjectUrl);
@@ -370,13 +506,23 @@ function App() {
     ? liveProgress?.vehicle_counts || eventCounts
     : eventCounts;
   async function handleLogin(credentials) {
+    authGeneration += 1;
+    persistAuth(credentials);
     setAuth(credentials);
     setError("");
   }
 
   function handleLogout() {
+    authGeneration += 1;
+    historyRequestRef.current += 1;
+    persistAuth(null);
     setAuth(null);
+    setView("overview");
     setCameras([]);
+    setHistorySessions([]);
+    setHistoryOffset(0);
+    setHistoryHasMore(false);
+    setIsLoadingHistory(false);
     setSession(null);
     setAnalytics({ vehicle_events: [], traffic_statistics: [] });
     setLiveProgress(null);
@@ -513,6 +659,34 @@ function App() {
     }
   }
 
+  async function openHistorySession(selected) {
+    setError("");
+    try {
+      if (selected.status === "completed") {
+        await loadAnalytics(selected.session_id);
+      } else {
+        setAnalytics({ vehicle_events: [], traffic_statistics: [] });
+      }
+      setLiveProgress(null);
+      setFile(null);
+      setLiveFrameObjectUrl((current) => {
+        if (current) URL.revokeObjectURL(current);
+        return "";
+      });
+      setVideoObjectUrl((current) => {
+        if (current) URL.revokeObjectURL(current);
+        return "";
+      });
+      setSession({
+        ...selected,
+        input_filename: selected.source_type === "camera" ? "Camera session" : "Video analysis",
+      });
+      setView("overview");
+    } catch (err) {
+      setError(err.message || "Could not load this session");
+    }
+  }
+
   if (!auth) return <Login onLogin={handleLogin} />;
 
   const recentEvents = analytics.vehicle_events.slice(-8).reverse();
@@ -524,6 +698,7 @@ function App() {
         <div className="workspace-label">WORKSPACE</div>
         <nav className="side-nav" aria-label="Main navigation">
           <button className={`nav-item ${view === "overview" ? "active" : ""}`} onClick={() => setView("overview")}><Icon name="grid" /><span>Overview</span></button>
+          <button className={`nav-item ${view === "history" ? "active" : ""}`} onClick={() => setView("history")}><Icon name="clock" /><span>History</span></button>
           <button className={`nav-item ${view === "cameras" ? "active" : ""}`} onClick={() => setView("cameras")}><Icon name="camera" /><span>Cameras</span><span className="nav-count">{cameras.length}</span></button>
         </nav>
         <div className="sidebar-bottom">
@@ -533,7 +708,7 @@ function App() {
       </aside>
 
       <main className="main-area">
-        <header className="topbar"><div className="breadcrumb"><span>Traffic Intelligence</span><span className="crumb-sep">/</span><b>{view === "overview" ? "Overview" : "Cameras"}</b></div><div className="topbar-right"><span className="local-indicator"><i /> LOCAL INSTANCE</span><button className="mobile-logout icon-button" onClick={handleLogout} title="Sign out"><Icon name="logout" /></button></div></header>
+        <header className="topbar"><div className="breadcrumb"><span>Traffic Intelligence</span><span className="crumb-sep">/</span><b>{view === "overview" ? "Overview" : view === "cameras" ? "Cameras" : "History"}</b></div><div className="topbar-right"><span className="local-indicator"><i /> LOCAL INSTANCE</span><button className="mobile-logout icon-button" onClick={handleLogout} title="Sign out"><Icon name="logout" /></button></div></header>
 
         <div className="page-content">
           {error && <div className="alert alert-error"><span>{error}</span><button className="icon-button" onClick={() => setError("")} aria-label="Dismiss"><Icon name="close" size={16} /></button></div>}
@@ -573,7 +748,7 @@ function App() {
 
               {session && <div className="session-caption"><Icon name="clock" size={14} /> Session {session.session_id} <span>·</span> {session.source_type === "video" ? "Uploaded video" : session.source_type}</div>}
             </>
-          ) : (
+          ) : view === "cameras" ? (
             <>
               <section className="page-heading"><div><div className="eyebrow"><span className="eyebrow-dot" /> CAMERA DIRECTORY</div><h1>Your cameras</h1><p>Manage stream sources and start or stop live traffic analysis.</p></div><button className="button button-primary" onClick={() => setCameraModal({})}><Icon name="plus" size={17} /> Add camera</button></section>
               <section className="camera-summary"><div className="camera-summary-icon"><Icon name="camera" size={22} /></div><div><b>{cameras.length} registered {cameras.length === 1 ? "camera" : "cameras"}</b><p>One live stream can run at a time and shares the video analysis worker.</p></div><div className="camera-summary-status"><span className="green-dot" /> API connected</div></section>
@@ -621,6 +796,42 @@ function App() {
                 </div>
               )}
             </>
+          ) : (
+            <>
+              <section className="page-heading">
+                <div><div className="eyebrow"><span className="eyebrow-dot" /> PAST ANALYSES</div><h1>Session history</h1><p>Browse previous video and camera analyses, then reopen their saved results.</p></div>
+                <button className="button button-quiet" disabled={isLoadingHistory} onClick={() => loadHistory().catch((err) => setError(err.message))}>
+                  {isLoadingHistory ? "Refreshing…" : "Refresh history"}
+                </button>
+              </section>
+              <section className="panel history-panel" aria-label="Processing session history">
+                <div className="history-heading"><div><div className="eyebrow">PROCESSING SESSIONS</div><h2>Your recent analyses</h2></div><span>{historySessions.length} loaded</span></div>
+                {isLoadingHistory && historySessions.length === 0 ? (
+                  <div className="history-empty">Loading session history…</div>
+                ) : historySessions.length === 0 ? (
+                  <div className="history-empty"><b>No analyses yet</b><p>Completed and failed video or camera sessions will appear here.</p></div>
+                ) : (
+                  <div className="history-list">
+                    {historySessions.map((item) => (
+                      <article className="history-row" key={item.session_id}>
+                        <div className="history-session-icon"><Icon name={item.source_type === "camera" ? "camera" : "file"} size={17} /></div>
+                        <div className="history-session-main">
+                          <b>{item.source_type === "camera" ? "Camera session" : "Uploaded video"}</b>
+                          <small>{formatDateTime(item.started_at)} · Session {String(item.session_id).slice(0, 8)}</small>
+                          {item.error && <small className="history-error">{item.error}</small>}
+                        </div>
+                        <span className={`job-status ${item.status}`}>{item.status}</span>
+                        <div className="history-count"><b>{item.total_vehicles ?? 0}</b><small>vehicles</small></div>
+                        <button className="history-open-button" disabled={isLoadingAnalytics || isLoadingHistory} onClick={() => openHistorySession(item)}>
+                          {isLoadingAnalytics ? "Loading…" : "View results"}
+                        </button>
+                      </article>
+                    ))}
+                  </div>
+                )}
+                {historyHasMore && <div className="history-more"><button className="button button-quiet" disabled={isLoadingHistory} onClick={() => loadHistory(historyOffset, true).catch((err) => setError(err.message))}>{isLoadingHistory ? "Loading…" : "Load more sessions"}</button></div>}
+              </section>
+            </>
           )}
           <footer className="page-footer"><span>Traffic Intelligence</span><span>YOLO26m <i /> ByteTrack <i /> SegFormer B2</span></footer>
         </div>
@@ -634,5 +845,10 @@ function App() {
 
 function capitalize(value = "") { return value.charAt(0).toUpperCase() + value.slice(1); }
 function formatVideoTime(seconds = 0) { return `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`; }
+function formatDateTime(value) {
+  if (!value) return "Start time unavailable";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+}
 
 export default App;

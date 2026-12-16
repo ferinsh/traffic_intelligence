@@ -232,6 +232,34 @@ def get_processing_job(session_id: UUID, user=Depends(get_current_user)):
     return _session_response(_owned_session(session_id, user))
 
 
+@router.get("/sessions")
+def list_processing_sessions(
+    limit: int = Query(default=25, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    user=Depends(get_current_user),
+):
+    """Return a page of processing sessions owned by the authenticated user."""
+    response = (
+        supabase.table("processing_sessions")
+        .select(
+            "id, camera_id, source_type, started_at, ended_at, status, "
+            "total_vehicles, error_message"
+        )
+        .eq("owner_id", str(user.id))
+        .order("started_at", desc=True)
+        .range(offset, offset + limit)
+        .execute()
+    )
+    rows = response.data or []
+    sessions = [_session_response(row) for row in rows[:limit]]
+    return {
+        "sessions": sessions,
+        "limit": limit,
+        "offset": offset,
+        "has_more": len(rows) > limit,
+    }
+
+
 @router.get("/sessions/{session_id}")
 def get_processing_session(session_id: UUID, user=Depends(get_current_user)):
     return _session_response(_owned_session(session_id, user))

@@ -65,7 +65,13 @@ class FastAPIHttpIntegrationTests(unittest.TestCase):
     def test_login_success_serializes_bearer_response(self):
         user = SimpleNamespace(id="http-user", email="person@example.com")
         response_data = SimpleNamespace(
-            session=SimpleNamespace(access_token="http-token"),
+            session=SimpleNamespace(
+                access_token="http-token",
+                refresh_token="http-refresh",
+                token_type="bearer",
+                expires_in=3600,
+                expires_at=1900000000,
+            ),
             user=user,
         )
         client = SimpleNamespace(
@@ -79,9 +85,41 @@ class FastAPIHttpIntegrationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {
             "access_token": "http-token",
+            "refresh_token": "http-refresh",
             "token_type": "bearer",
+            "expires_in": 3600,
+            "expires_at": 1900000000,
             "user": {"id": "http-user", "email": "person@example.com"},
         })
+
+    def test_refresh_http_endpoint_returns_new_tokens(self):
+        user = SimpleNamespace(id="http-user", email="person@example.com")
+        response_data = SimpleNamespace(
+            session=SimpleNamespace(
+                access_token="rotated-access",
+                refresh_token="rotated-refresh",
+                token_type="bearer",
+                expires_in=1800,
+                expires_at=1900001800,
+            ),
+            user=user,
+        )
+        client = SimpleNamespace(
+            auth=SimpleNamespace(refresh_session=lambda token: response_data)
+        )
+        with patch.object(auth, "auth_client", client):
+            response = self.client.post(
+                "/auth/refresh",
+                json={"refresh_token": "current-refresh"},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["access_token"], "rotated-access")
+        self.assertEqual(response.json()["refresh_token"], "rotated-refresh")
+        self.assertEqual(response.json()["expires_in"], 1800)
+
+    def test_refresh_http_endpoint_rejects_empty_refresh_token(self):
+        response = self.client.post("/auth/refresh", json={"refresh_token": ""})
+        self.assertEqual(response.status_code, 422)
 
     def test_invalid_bearer_token_returns_401(self):
         db = SimpleNamespace(
@@ -145,6 +183,63 @@ class FastAPIHttpIntegrationTests(unittest.TestCase):
         self.use_authenticated_user()
         response = self.client.get("/processing/sessions/not-a-uuid/analytics")
         self.assertEqual(response.status_code, 422)
+
+    def test_session_history_endpoint_rejects_invalid_pagination(self):
+        self.use_authenticated_user()
+        for query in ("limit=0", "limit=101", "offset=-1"):
+            with self.subTest(query=query):
+                response = self.client.get(f"/processing/sessions?{query}")
+                self.assertEqual(response.status_code, 422)
+
+    def test_session_history_http_endpoint_returns_owner_scoped_page(self):
+        self.use_authenticated_user()
+        record = {
+            "id": str(UUID(int=90)),
+            "camera_id": None,
+            "source_type": "video",
+            "status": "completed",
+            "started_at": "2026-12-16T10:00:00+00:00",
+            "ended_at": "2026-12-16T10:01:00+00:00",
+            "total_vehicles": 16,
+            "error_message": None,
+        }
+
+        class Query:
+            def __init__(self):
+                self.calls = []
+
+            def select(self, value):
+                self.calls.append(("select", value))
+                return self
+
+            def eq(self, key, value):
+                self.calls.append(("eq", key, value))
+                return self
+
+            def order(self, field, **kwargs):
+                self.calls.append(("order", field, kwargs))
+                return self
+
+            def range(self, start, end):
+                self.calls.append(("range", start, end))
+                return self
+
+            def execute(self):
+                return SimpleNamespace(data=[record])
+
+        query = Query()
+        database = SimpleNamespace(table=lambda name: query)
+        with patch.object(processing, "supabase", database):
+            response = self.client.get("/processing/sessions?limit=10&offset=20")
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["limit"], 10)
+        self.assertEqual(payload["offset"], 20)
+        self.assertFalse(payload["has_more"])
+        self.assertEqual(payload["sessions"][0]["total_vehicles"], 16)
+        self.assertIn(("eq", "owner_id", "http-owner"), query.calls)
+        self.assertIn(("order", "started_at", {"desc": True}), query.calls)
+        self.assertIn(("range", 20, 30), query.calls)
 
     def test_analytics_endpoint_returns_conflict_until_session_is_complete(self):
         self.use_authenticated_user()
