@@ -193,6 +193,12 @@ Run the API from the project root with the project virtual environment:
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --reload
 ```
 
+`POST /auth/login` returns the access token, refresh token and access-token
+expiry. When the access token needs renewal, the dashboard calls
+`POST /auth/refresh` with `{"refresh_token":"<refresh-token>"}`. Supabase
+rotates the token pair; if the refresh token is expired or rejected, the API
+returns `401` and the user must sign in again.
+
 Send the video bytes as the request body (rather than multipart form data):
 
 ```powershell
@@ -236,9 +242,9 @@ Open the local address printed by Vite (normally `http://127.0.0.1:5173`).
 For a deployed frontend, set `VITE_API_BASE_URL` to the backend URL and
 configure FastAPI CORS for that frontend origin. The dashboard stores the
 Supabase access and refresh tokens in browser local storage, so a page reload
-restores the session. It refreshes the access token shortly before expiry and
-retries a protected request once after an authentication failure. Signing out
-clears the locally stored tokens.
+restores the session. It refreshes the access token about one minute before
+expiry, retries a protected request once after a `401`, and clears the saved
+session if renewal fails. Signing out clears the locally stored tokens.
 
 ### Running the automated tests
 
@@ -466,7 +472,8 @@ current schema unchanged.
 
 - **Authentication:** login and protected endpoints use Supabase Auth. Account
   registration is not exposed in this application. The dashboard persists the
-  session in browser storage and refreshes expiring access tokens.
+  session in browser storage, refreshes access tokens before expiry, and signs
+  the user out locally if Supabase rejects the refresh token.
 - **Processing manager:** video jobs run sequentially in a local in-process
   worker. There is no durable job queue or API to cancel uploaded-video jobs.
 - **Multi-camera foundation:** users can register cameras and associate an
